@@ -1,0 +1,19 @@
+[package]
+name = "fmp3-c"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "CC0-1.0 OR 0BSD"
+description = "C interface of the fmp3 MP3 encoder"
+
+[lib]
+name = "fmp3"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+encoder = { package = "fmp3", path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

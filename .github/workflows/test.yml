@@ -1,0 +1,32 @@
+name: test
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: cargo build --release
+        working-directory: capi
+      - if: runner.os == 'Linux'
+        run: |
+          cc -Wall -Wextra -Icapi/include capi/tests/test.c capi/target/release/libfmp3.a -lm -lpthread -ldl -o ctest
+          ./ctest
+          rustup target add wasm32-unknown-unknown
+          (cd capi && cargo build --release --target wasm32-unknown-unknown)
+          node web/check.mjs capi/target/wasm32-unknown-unknown/release/fmp3.wasm
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          sh swift/build.sh
+          swift test
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - run: rustup toolchain install 1.82 --profile minimal && cargo +1.82 test --release

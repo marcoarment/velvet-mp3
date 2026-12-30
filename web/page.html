@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fmp3</title>
+<style>
+:root { color-scheme: light dark; --ink: light-dark(#1c1b19, #eceae4); --soft: light-dark(#6a675f, #9d998f); --line: light-dark(#dcd8ce, #3a3833);
+  --paper: light-dark(#faf8f3, #191816); --card: light-dark(#fff, #22211e); --accent: light-dark(#a33c12, #f0915f); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+main { max-width: 46rem; margin: 0 auto; padding: 2.5rem 1rem 4rem; }
+h1 { font-size: 1.6rem; margin: 0; letter-spacing: -.01em; }
+h2 { font-size: 1.05rem; margin: 0 0 .75rem; }
+p { margin: .25rem 0 1rem; color: var(--soft); max-width: 38rem; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1.1rem 1.2rem; margin-top: 1rem; }
+#drop { border: 1.5px dashed var(--soft); border-radius: 8px; margin-top: 1rem; text-align: center; padding: 2rem 1rem; cursor: pointer; }
+#drop.over, #drop:focus-within { border-color: var(--accent); }
+input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.row { display: flex; flex-wrap: wrap; gap: .6rem .9rem; align-items: center; }
+select, button { font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: .4rem .7rem; }
+button { cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--paper); }
+button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+progress, input[type=range] { width: 100%; accent-color: var(--accent); }
+.small { font-size: .88rem; color: var(--soft); font-variant-numeric: tabular-nums; }
+a { color: var(--accent); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1>fmp3</h1>
+<p>An MP3 encoder that runs in this page. Your audio stays on your computer.</p>
+
+<label id="drop" class="row" style="justify-content:center"><input type="file" id="file" accept="audio/*,.wav,.flac,.m4a,.aif,.aiff">
+<span id="name">Drop an audio file here, or click to choose one. Lossless is best.</span></label>
+
+<section id="settings" hidden>
+<div class="row">
+<label>Mode <select id="mode"><option value="cbr">Constant bitrate</option><option value="abr">Average bitrate</option><option value="vbr">Constant quality (VBR)</option></select></label>
+<label id="value-label"><span id="value-name">Bitrate</span> <select id="value"></select></label>
+<button class="main" id="encode">Encode</button>
+</div>
+<progress id="progress" value="0" max="1" hidden></progress>
+<p class="small" id="result" style="margin:.8rem 0 0" role="status"></p>
+</section>
+
+<section id="listen" hidden>
+<h2>Compare</h2>
+<div class="row" id="sources"></div>
+<div class="row" style="margin-top:.8rem">
+<button id="play">Play</button>
+<span class="small" id="time">0:00</span>
+<label class="small">Loop <select id="loop"><option value="0">everything</option><option value="3">3 s from here</option><option value="8">8 s from here</option></select></label>
+<label class="small"><input type="file" id="other" accept="audio/*,.mp3"><u style="cursor:pointer">Add another encoder's file</u></label>
+</div>
+<input type="range" id="seek" min="0" max="1" step="any" value="0" aria-label="Position">
+</section>
+
+<section id="abx" hidden>
+<h2>Blind test</h2>
+<p>X is one of the two, at random. Listen as often as you like, then say which.</p>
+<div class="row">
+<label>A <select id="a"></select></label> <label>B <select id="b"></select></label>
+<button id="start">Start over</button>
+</div>
+<div class="row" style="margin-top:.8rem">
+<button data-play="a">Hear A</button><button data-play="b">Hear B</button><button data-play="x">Hear X</button>
+<button data-say="a" class="main">X is A</button><button data-say="b" class="main">X is B</button>
+</div>
+<p class="small" id="score" style="margin:.8rem 0 0" role="status"></p>
+</section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const KBPS = [320, 256, 224, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32];
+const WORKER = /*WORKER*/"";
+const WASM = /*WASM*/"";
+const bytes = Uint8Array.from(atob(WASM), (c) => c.charCodeAt(0));
+const worker = new Worker(URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" })));
+
+let audio, source, sources = [], current = 0, node, gains = [], startedAt = 0, offset = 0, playing = false, job = 0, saved = "";
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+/** Shows `nodes` as the result. The MP3 behind the link to save it stays in memory only as long as its link is shown. */
+function result(url, ...nodes) {
+  if (saved) URL.revokeObjectURL(saved);
+  saved = url;
+  $("result").replaceChildren(...nodes);
+}
+
+/** WAV files are read here, so that their sample rate survives. Everything else goes to the browser. */
+function wav(buffer) {
+  const v = new DataView(buffer), id = (p) => String.fromCharCode(...new Uint8Array(buffer, p, 4));
+  if (buffer.byteLength < 44 || id(0) !== "RIFF" || id(8) !== "WAVE") return null;
+  let at = 12, f;
+  while (at + 8 <= buffer.byteLength) {
+    const size = v.getUint32(at + 4, true), p = at + 8;
+    if (id(at) === "fmt ") {
+      let tag = v.getUint16(p, true);
+      if (tag === 0xfffe) tag = v.getUint16(p + 24, true);
+      f = { tag, channels: v.getUint16(p + 2, true), rate: v.getUint32(p + 4, true), bits: v.getUint16(p + 14, true) };
+    } else if (id(at) === "data") {
+      const get = f && { "1/16": (p) => v.getInt16(p, true) / 32768, "1/24": (p) => (v.getUint8(p) | v.getInt16(p + 1, true) << 8) / 8388608,
+        "1/32": (p) => v.getInt32(p, true) / 2147483648, "3/32": (p) => v.getFloat32(p, true) }[`${f.tag}/${f.bits}`];
+      if (!get || f.channels < 1) return null;
+      const step = f.bits / 8, n = Math.floor(Math.min(size, buffer.byteLength - p) / step / f.channels);
+      return { rate: f.rate, pcm: Array.from({ length: f.channels }, (_, c) => Float32Array.from({ length: n }, (_, i) => get(p + (i * f.channels + c) * step))) };
+    }
+    at = p + size + (size & 1);
+  }
+  return null;
+}
+
+async function read(file) {
+  const buffer = await file.arrayBuffer();
+  const w = wav(buffer);
+  if (w) return w;
+  // at 48 kHz unless the browser is told otherwise; 44.1 kHz is more likely right for music
+  const d = await new OfflineAudioContext(2, 1, 44100).decodeAudioData(buffer);
+  return { rate: d.sampleRate, pcm: Array.from({ length: d.numberOfChannels }, (_, c) => d.getChannelData(c)) };
+}
+
+function toBuffer({ rate, pcm }) {
+  const b = new AudioBuffer({ length: Math.max(1, pcm[0].length), numberOfChannels: pcm.length, sampleRate: rate });
+  pcm.forEach((x, c) => b.copyToChannel(x, c));
+  return b;
+}
+
+/** At the rate of the speakers, so that switching is only a matter of volume. */
+async function resampled(b) {
+  const o = new OfflineAudioContext(b.numberOfChannels, Math.ceil(b.duration * audio.sampleRate), audio.sampleRate);
+  const n = new AudioBufferSourceNode(o, { buffer: b });
+  n.connect(o.destination);
+  n.start();
+  return o.startRendering();
+}
+
+/** Samples by which `y` is late. */
+function lag(x, y, most = 3000) {
+  const n = Math.min(48000, x.length - 2 * most, y.length - 2 * most);
+  if (n < 5000) return 0;
+  let at = most, loud = 0;
+  for (let p = most; p + n < Math.min(x.length, y.length) - most; p += n) {
+    let e = 0;
+    for (let i = 0; i < n; i += 7) e += x[p + i] ** 2;
+    if (e > loud) [loud, at] = [e, p];
+  }
+  const score = (d, step) => { let s = 0; for (let i = 0; i < n; i += step) s += x[at + i] * y[at + i + d]; return s; };
+  let best = 0, top = score(0, 1);
+  for (let d = -most; d <= most; d++) { const s = score(d, 1); if (s > top) [top, best] = [s, d]; }
+  return best;
+}
+
+async function add(name, b, fixed) {
+  let buffer = await resampled(b);
+  if (sources.length) {
+    const d = lag(sources[0].buffer.getChannelData(0), buffer.getChannelData(0));
+    if (d) {
+      const moved = new AudioBuffer({ length: buffer.length, numberOfChannels: buffer.numberOfChannels, sampleRate: buffer.sampleRate });
+      for (let c = 0; c < buffer.numberOfChannels; c++) {
+        const x = buffer.getChannelData(c);
+        moved.copyToChannel(d > 0 ? x.subarray(d) : x.subarray(0, x.length + d), c, Math.max(0, -d));
+      }
+      buffer = moved;
+    }
+  }
+  const old = sources.findIndex((s) => s.fixed === fixed);
+  if (old >= 0) sources[old] = { name, buffer, fixed }; else sources.push({ name, buffer, fixed });
+  show();
+}
+
+function show() {
+  $("sources").replaceChildren(...sources.map((s, i) => {
+    const b = document.createElement("button");
+    b.textContent = s.name;
+    b.onclick = () => pick(i);
+    return b;
+  }));
+  for (const [k, other] of [["a", 0], ["b", 1]]) {
+    const was = $(k).length > 1 ? $(k).selectedIndex : -1;
+    $(k).replaceChildren(...sources.map((s, i) => new Option(s.name, i)));
+    $(k).selectedIndex = was >= 0 && was < sources.length ? was : Math.min(other, sources.length - 1);
+  }
+  $("listen").hidden = false;
+  $("abx").hidden = sources.length < 2;
+  if (playing) play(position());
+  pick(Math.min(current, sources.length - 1));
+  reset();
+}
+
+function mark(blind) {
+  [...$("sources").children].forEach((b, i) => b.setAttribute("aria-pressed", !blind && i === current));
+  document.querySelectorAll("[data-play]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.play === blind));
+}
+
+function pick(i, blind = "") {
+  current = i;
+  mark(blind);
+  const t = audio.currentTime;
+  gains.forEach((g, k) => { g.gain.cancelScheduledValues(t); g.gain.setTargetAtTime(k === i ? 1 : 0, t, 0.004); });
+}
+
+const total = () => sources[0].buffer.duration;
+const range = () => { const n = +$("loop").value; return n ? [offset, Math.min(offset + n, total())] : [0, total()]; };
+function position() {
+  if (!playing) return offset;
+  const [from, to] = range();
+  const t = offset + audio.currentTime - startedAt;
+  return t < to ? t : from + (t - from) % Math.max(.01, to - from);
+}
+
+function stop() {
+  node?.forEach((n) => n.stop());
+  node = null;
+  gains = [];
+  playing = false;
+  $("play").textContent = "Play";
+}
+
+function play(at) {
+  if (node) stop();
+  audio.resume();
+  offset = at >= total() - .05 ? 0 : at;
+  const [from, to] = range(), t = audio.currentTime + .03;
+  node = sources.map((s, i) => {
+    const g = new GainNode(audio, { gain: i === current ? 1 : 0 });
+    const n = new AudioBufferSourceNode(audio, { buffer: s.buffer, loop: true, loopStart: from, loopEnd: Math.min(to, s.buffer.duration) });
+    n.connect(g).connect(audio.destination);
+    n.start(t, offset);
+    gains.push(g);
+    return n;
+  });
+  startedAt = t;
+  playing = true;
+  $("play").textContent = "Pause";
+}
+
+$("play").onclick = () => { if (playing) { const p = position(); stop(); offset = p; } else play(offset); };
+$("seek").oninput = (e) => { const p = e.target.value * total(); playing ? play(p) : (offset = p); };
+$("loop").onchange = () => { if (playing) play(position()); };
+(function tick() {
+  if (sources.length) {
+    const p = position();
+    if (document.activeElement !== $("seek") || playing) $("seek").value = p / total();
+    $("time").textContent = `${clock(p)} of ${clock(total())}`;
+  }
+  requestAnimationFrame(tick);
+})();
+
+// the blind test
+let x = "a", right = 0, tries = 0;
+const coin = () => (crypto.getRandomValues(new Uint8Array(1))[0] & 1 ? "a" : "b");
+function chance() {
+  let p = 0, c = 1;
+  for (let k = 0; k <= tries; k++) { if (k >= right) p += c; c = c * (tries - k) / (k + 1); }
+  return p / 2 ** tries;
+}
+function reset() { right = tries = 0; x = coin(); $("score").textContent = "No answers yet."; }
+$("start").onclick = $("a").onchange = $("b").onchange = reset;
+document.querySelectorAll("[data-play]").forEach((b) => (b.onclick = () => {
+  const which = b.dataset.play;
+  pick(+$(which === "x" ? x : which).value, which);
+  if (!playing) play(offset);
+}));
+document.querySelectorAll("[data-say]").forEach((b) => (b.onclick = () => {
+  tries++;
+  const hit = b.dataset.say === x;
+  right += hit;
+  x = coin();
+  mark(" ");
+  if (playing) { const p = position(); stop(); offset = p; }
+  const p = chance();
+  $("score").textContent = `${hit ? "Right" : "Wrong"}. ${right} of ${tries} right; chance by guessing: ${p < .001 ? "below 0.1" : (100 * p).toFixed(1)}%.` + (p < .05 ? " You can hear a difference." : "");
+}));
+
+// encoding
+$("mode").onchange = () => {
+  const vbr = $("mode").value === "vbr";
+  $("value-name").textContent = vbr ? "Quality" : "Bitrate";
+  $("value").replaceChildren(...(vbr ? [...Array(10).keys()].map((q) => new Option(["0 (best)"][q] ?? (q === 9 ? "9 (smallest)" : q), q)) : KBPS.map((k) => new Option(k + " kbps", k))));
+  $("value").value = vbr ? 2 : 128;
+};
+$("mode").onchange();
+
+async function open(file) {
+  if (!file) return;
+  try {
+    if (playing) stop();
+    audio ??= new AudioContext();
+    $("name").textContent = `Reading ${file.name}…`;
+    const s = await read(file);
+    if (s.pcm.length > 2) s.pcm.length = 2;
+    if (!s.pcm[0].length) throw new Error("no samples");
+    source = { ...s, name: file.name };
+    sources = [];
+    current = offset = 0;
+    await add("Original", toBuffer(s), "original");
+    $("name").textContent = `${file.name}: ${clock(s.pcm[0].length / s.rate)}, ${s.rate / 1000} kHz, ${s.pcm.length === 1 ? "mono" : "stereo"}`;
+    $("settings").hidden = false;
+    result("");
+  } catch (e) {
+    $("name").textContent = `Cannot read ${file.name}. Try a WAV file.`;
+    console.error(e);
+  }
+}
+$("file").onchange = (e) => open(e.target.files[0]);
+$("drop").ondragover = (e) => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = (e) => { e.preventDefault(); $("drop").classList.remove("over"); open(e.dataTransfer.files[0]); };
+$("other").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (f) try { await add(f.name, toBuffer(await read(f)), "other"); } catch { result("", `Cannot read ${f.name}.`); }
+};
+
+$("encode").onclick = () => {
+  const mode = $("mode").value, value = +$("value").value, from = source;
+  $("encode").disabled = true;
+  $("progress").hidden = false;
+  $("progress").value = 0;
+  result("");
+  worker.postMessage({ id: ++job, wasm: bytes, pcm: from.pcm, settings: { sampleRate: from.rate, mode, kbps: value, quality: value } });
+  worker.onmessage = async ({ data: d }) => {
+    if (d.id !== job) return;
+    if (d.done !== undefined) return void ($("progress").value = d.done);
+    $("encode").disabled = false;
+    $("progress").hidden = true;
+    if (d.error) return void result("", d.error);
+    const seconds = from.pcm[0].length / from.rate, name = from.name.replace(/\.[^.]*$/, "") + ".mp3";
+    const url = URL.createObjectURL(new Blob([d.mp3], { type: "audio/mpeg" }));
+    const link = Object.assign(document.createElement("a"), { href: url, download: name, textContent: `Save ${name}` });
+    result(url, link, `, ${(d.mp3.length / 1e6).toFixed(2)} MB, ${(d.mp3.length * 8 / seconds / 1000).toFixed(0)} kbps, ${(seconds / d.seconds).toFixed(0)}× real time`);
+    if (from === source) {
+      const label = mode === "vbr" ? `V${value}` : mode === "abr" ? `~${value} kbps` : `${value} kbps`;
+      await add(`fmp3 ${label}`, await audio.decodeAudioData(d.mp3.buffer.slice(0)), "fmp3");
+    }
+  };
+};
+</script>
+</body>
+</html>

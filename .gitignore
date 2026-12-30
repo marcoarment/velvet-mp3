@@ -1,0 +1,6 @@
+target/
+.DS_Store
+swift/CFMP3.xcframework
+.build
+.swiftpm
+web/fmp3.html

@@ -1,0 +1,35 @@
+[package]
+name = "fmp3"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "CC0-1.0 OR 0BSD"
+description = "MPEG-1 Layer III encoder"
+
+[lib]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "fmp3"
+path = "src/main.rs"
+required-features = ["std"]
+
+[features]
+default = ["std"]
+std = []
+# Kept for compatibility; the deeper rate-distortion search is now always enabled.
+quality = []
+# Experimental and off by default: Accelerate and Metal on Apple targets. Its output differs from the
+# portable build, it does not check for GPU errors, and it needs macOS 13.3 or iOS 16.4. See DESIGN.md.
+apple = ["std"]
+# Read parameters from the environment: PSY_PARAMS and ENC_PARAMS, as "name=value,...".
+tune = ["std"]
+
+[lints.clippy]
+excessive_precision = "allow"
+manual_clamp = "allow" # max and min also turn NaN into a number
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
