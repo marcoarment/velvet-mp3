@@ -23,7 +23,7 @@ jobs:
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
           sh swift/build.sh
-          swift test
+          VELVET_LOCAL=1 swift test
   lint:
     runs-on: ubuntu-latest
     steps:

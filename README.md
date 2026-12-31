@@ -14,10 +14,29 @@ An MP3 encoder in Rust, written from the standard and in the public domain.
 
 Not made for: MPEG-2 and 2.5 (output below 32 kHz), 32-bit processors, being a drop-in replacement for the interface of LAME.
 
+## Install
+
+On a Mac or Linux with [Homebrew](https://brew.sh):
+
+```sh
+brew install marcoarment/tap/velvetmp3
+```
+
+Without Homebrew, download the tool itself. It needs nothing else installed. Replace `macos` with `linux-x86_64` or `linux-arm64`:
+
+```sh
+curl -L https://github.com/marcoarment/velvet-mp3/releases/latest/download/velvetmp3-macos.tar.gz | tar xz
+velvetmp3/bin/velvetmp3 in.wav
+```
+
+For Windows, get [the zip file](https://github.com/marcoarment/velvet-mp3/releases/latest/download/velvetmp3-windows-x86_64.zip).
+All of these include the [C library](#c). For an app, add the [Swift package](#swift). Or just [try it in the browser](https://marcoarment.github.io/velvet-mp3/encoder/).
+
+To build it yourself you need only [Rust](https://rustup.rs) 1.82 or later: `cargo install velvetmp3`.
+
 ## Command line
 
 ```
-cargo build --release              # makes target/release/velvetmp3
 velvetmp3 in.wav                   # in.mp3 with VBR quality 2, about 175 kbps for music in stereo
 velvetmp3 -V 0 in.wav out.mp3      # best VBR quality, about 230 kbps
 velvetmp3 -b 128 in.wav out.mp3    # constant bitrate
@@ -31,7 +50,8 @@ ffmpeg -i in.m4a -f wav - | velvetmp3 - out.mp3
 
 ## Rust
 
-The Cargo package is `velvetmp3`. Import the library as `velvet`.
+Run `cargo add velvetmp3`. Import the library as `velvet`.
+With `default-features = false` it is `no_std`: it needs only `alloc`, and uses one thread.
 
 ```rust
 let settings = velvet::Settings { mode: velvet::Mode::Cbr(128), ..Default::default() };
@@ -44,13 +64,25 @@ mp3[..end.header.len()].copy_from_slice(&end.header); // length, seek points, wh
 
 ## C
 
-Run `cargo build --release` in `capi` to build static and dynamic versions of `libvelvetmp3`.
+The [downloads](#install) contain `velvetmp3.h` and static and dynamic versions of `libvelvetmp3`. With Homebrew:
+
+```sh
+cc app.c $(pkg-config --cflags --libs velvetmp3)
+```
+
+To build the libraries yourself, run `cargo build --release` in `capi`.
 See the example in [`capi/include/velvetmp3.h`](capi/include/velvetmp3.h). Each push replaces the output.
 A rejected push clears it. After `velvet_finish`, the last output and the header stay readable until `velvet_free`.
 
 ## Swift
 
-Run `swift/build.sh`, then add this folder as a package.
+In Xcode, choose File → Add Package Dependencies and paste `https://github.com/marcoarment/velvet-mp3`. Or in `Package.swift`:
+
+```swift
+.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.0")     // the product is "VelvetMP3"
+```
+
+For macOS 12 and iOS 15 or later, and the simulator. The encoder comes compiled, so Rust is not needed.
 
 ```swift
 import VelvetMP3

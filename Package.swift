@@ -1,13 +1,23 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// Run swift/build.sh first: it builds swift/CVelvetMP3.xcframework.
+// The encoder comes as a compiled framework from the release, so nobody needs Rust to use this package.
+// To work on the encoder itself, run swift/build.sh and set VELVET_LOCAL=1.
+// The release workflow writes the address and the checksum (tools/stamp.sh).
+let encoder: Target = Context.environment["VELVET_LOCAL"] != nil
+    ? .binaryTarget(name: "CVelvetMP3", path: "swift/CVelvetMP3.xcframework")
+    : .binaryTarget(
+        name: "CVelvetMP3",
+        url: "https://github.com/marcoarment/velvet-mp3/releases/download/v0.1.0/CVelvetMP3.xcframework.zip",
+        checksum: "0000000000000000000000000000000000000000000000000000000000000000"
+    )
+
 let package = Package(
     name: "VelvetMP3",
     platforms: [.iOS(.v15), .macOS(.v12)],
     products: [.library(name: "VelvetMP3", targets: ["VelvetMP3"])],
     targets: [
-        .binaryTarget(name: "CVelvetMP3", path: "swift/CVelvetMP3.xcframework"),
+        encoder,
         .target(
             name: "VelvetMP3",
             dependencies: ["CVelvetMP3"],
