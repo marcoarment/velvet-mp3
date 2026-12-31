@@ -138,6 +138,43 @@ steady(() => encode([tone(100), tone(100)], cbr));
   assert.ok(memory !== first && posted.at(-1).id === 5 && posted.at(-1).mp3.length > 1000);
 }
 
+// Exercise the actual embedded decoder without browser codec support. The two
+// half-second 48 kHz fixtures have a positive left pulse and a negative right
+// pulse. The M4A is ALAC and the MP4 contains AAC-LC alongside black video.
+WebAssembly.instantiate = real;
+{
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "velvetmp3-input-"));
+  try {
+    const page = path.join(folder, "encoder.html");
+    const build = spawnSync(process.execPath, [fileURLToPath(new URL("build.mjs", here)), process.argv[2], page], { encoding: "utf8" });
+    assert.equal(build.status, 0, build.stderr);
+    const html = fs.readFileSync(page, "utf8");
+    const source = JSON.parse(html.match(/^const INPUT_WORKER = (.+);$/m)[1]);
+    let received;
+    const send = new Function("postMessage", `let onmessage;${source}; return data => onmessage({ data });`)((m) => received = m);
+    for (const ext of ["m4a", "mp4"]) {
+      await send(fs.readFileSync(new URL("input/pulses." + ext, here)));
+      assert.equal(received.rate, 48000, received.error);
+      assert.equal(received.pcm.length, 2);
+      const [left, right] = received.pcm;
+      assert.ok(left.length >= 24000 && left.length === right.length);
+      assert.ok(left.some((x) => x > .4) && right.some((x) => x < -.4));
+      if (ext === "m4a") {
+        assert.equal(left[3000], .75);
+        assert.equal(right[12000], -.75);
+      }
+    }
+    await send(encode([tone(44100)], { ...cbr, channels: 1 }));
+    assert.equal(received.rate, 44100, received.error);
+    assert.equal(received.pcm.length, 1);
+    assert.ok(received.pcm[0].some((x) => x > .2));
+    await send(new Uint8Array(32));
+    assert.match(received.error, /No supported audio track/);
+  } finally {
+    fs.rmSync(folder, { recursive: true });
+  }
+}
+
 // test.mjs says what it cannot read
 {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "velvetmp3-"));
