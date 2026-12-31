@@ -1,18 +1,13 @@
 # Velvet MP3
 
-An MP3 encoder in Rust, written from the standard and in the public domain.
+A fast, high-quality, public-domain MP3 encoder that outperforms or effectively matches all other known encoders in sound quality, especially at lower bitrates.
 
-[Interactive graphs](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) · [Music VBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music) · [Browser encoder](https://marcoarment.github.io/velvet-mp3/encoder/) · [Blind listening test](https://marcoarment.github.io/velvet-mp3-comparisons/)
+- __Try it:__ [Browser encoder](https://marcoarment.github.io/velvet-mp3/encoder/) · [Blind listening test](https://marcoarment.github.io/velvet-mp3-comparisons/)
+- Interactive quality graphs: [CBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) · [VBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music)
 
-- Velvet scores above LAME at every tested CBR bitrate in the [listener model](#listener-model-results)
-  when both keep the input sample rate. A blind test with one listener found a bug that the model missed.
-- CBR, ABR and VBR; 32, 44.1 and 48 kHz; mono and stereo. The input may have any usual sample rate.
-- Gapless playback, exact seeking, ID3 tags with cover and chapters.
-- Uses all processor cores. The output is the same on every platform and for any number of threads.
-- Safe Rust without dependencies; `unsafe` only at the C boundary.
-- For Rust, C, Swift, browsers, and the command line.
+Written in Rust for safety, with C and Swift interfaces for easy deployment and integration into any project or platform.
 
-Not made for: MPEG-2 and 2.5 (output below 32 kHz), 32-bit processors, being a drop-in replacement for the interface of LAME.
+Velvet MP3 was entirely AI-coded, while Marco provided direction, hardware, libraries of music and podcasts for testing and training, listening tests, and ideas, some of which were good (and many that weren't).
 
 ## Install
 
@@ -120,13 +115,25 @@ To embed the encoder, import `load` from [`web/velvetmp3.js`](web/velvetmp3.js) 
 `const velvet = await load(wasmBytes)`. Use `velvet.encode` for a whole file. For streaming, create a
 `velvet.Encoder`, push one `Float32Array` per channel at a time and end with `finish()` or `free()`.
 
-## Choices it makes for you
+## Implementation details
+
+- Velvet scores above LAME at every tested CBR bitrate in the [listener model](#listener-model-results)
+  when both keep the input sample rate. A blind test with one listener found a bug that the model missed.
+- CBR, ABR and VBR; 32, 44.1 and 48 kHz; mono and stereo. The input may have any usual sample rate.
+- Gapless playback, exact seeking, ID3 tags with cover and chapters.
+- Uses all processor cores. The output is the same on every platform and for any number of threads.
+- Safe Rust without dependencies; `unsafe` only at the C boundary.
+- For Rust, C, Swift, browsers, and the command line.
+
+Not made for: MPEG-2 and 2.5 (output below 32 kHz), 32-bit processors, being a drop-in replacement for the interface of LAME.
+
+### Choices it makes for you
 
 - CBR and ABR keep a sample rate of 32, 44.1 or 48 kHz at every bitrate, and treble up to 14 kHz at 32 kbps in stereo, 18.5 at 64 and
   20 at 96. Below about 80 kbps, `-r 32000` trades treble for fewer artifacts. VBR of low quality does that by itself.
 - Input beyond full scale is clipped.
-- The encoder name in the file is `LAME/VMP3`. No code of LAME is involved; FFmpeg and browsers cut the padding for gapless
-  playback only if the name starts like that. When space permits, the frame also spells out `Velvet MP3`.
+- The encoder name in the file is `LAME/VMP3`. No code or derivative of LAME is actually involved in Velvet MP3, but many decoders only 
+  support gapless playback when this string begins with `LAME`. When available, the encoded frames' unused space also includes `Velvet MP3`.
 
 ## Quality
 
@@ -247,7 +254,7 @@ On an Apple M6, times faster than real time for one stereo file at 44.1 kHz:
 | `-b 320` | 42 | 213 |
 | `-V 2` | 68 | 393 |
 
-LAME `-q 2`, which has one thread, reaches 148. So for one file on a whole computer Velvet MP3 is faster, and per core it is
+LAME `-q 2`, which has one thread, reaches 148. So for one file on a whole computer, Velvet MP3 is faster, and per core, it is
 three times slower.
 
 ## License
