@@ -1,6 +1,6 @@
 # Velvet MP3 quality measurements
 
-Open [the comparison](../VELVET-COMPARISON.html) in a browser. It works offline. The **Music · VBR** tab includes the settings matched to LAME V0 and a high bitrate view. Select a metric, hide curves with the legend or inspect a single point. The comparison table always includes every eligible encoder at the selected budget. The all-settings table and its CSV download follow the chart filters.
+Open the [CBR graphs](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) or [music graphs](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music), or save the [standalone HTML file](../VELVET-COMPARISON.html) for offline use. The **Music · VBR** tab includes the settings matched to LAME V0 and a high bitrate view. Select a metric, hide curves with the legend or inspect a single point. The comparison table always includes every eligible encoder at the selected budget. The all-settings table and its CSV download follow the chart filters.
 
 ## Results at a glance
 
@@ -29,9 +29,7 @@ Run `python3 benchmarks/build.py` in the Velvet repository to regenerate the rep
 
 ### GitHub Pages
 
-The README links to `VELVET-COMPARISON.html` and `VELVET-COMPARISON.html#music` relative to the project root.
-Serving the root with GitHub Pages keeps both links and the SVGs under the same project path.
-The interactive file contains its data and scripts, so it can also be hosted on its own.
+GitHub Pages serves the root of `main`. The home page forwards to the interactive report and preserves the selected tab. After updating measurements, run `python3 benchmarks/build.py` and commit the generated report and figures. To refresh the browser encoder, follow the build steps in the project README and set the output path to `encoder/index.html`. The listening test is published from its own repository.
 
 ## What was tested
 

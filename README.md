@@ -2,7 +2,7 @@
 
 An MP3 encoder in Rust, written from the standard and in the public domain.
 
-[Quality graphs](#quality) · [Interactive comparison](VELVET-COMPARISON.html) · [Music VBR](VELVET-COMPARISON.html#music)
+[Interactive graphs](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) · [Music VBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music) · [Browser encoder](https://marcoarment.github.io/velvet-mp3/encoder/) · [Blind listening test](https://marcoarment.github.io/velvet-mp3-comparisons/)
 
 - Velvet scores above LAME at every tested CBR bitrate in the [listener model](#listener-model-results)
   when both keep the input sample rate. A blind test with one listener found a bug that the model missed.
@@ -67,6 +67,8 @@ older file whole. `VelvetEncoder` takes samples or `AVAudioPCMBuffer`s of `Float
 
 ## Browser
 
+[Encode a file in your browser](https://marcoarment.github.io/velvet-mp3/encoder/) or [compare Velvet MP3 with LAME and optional Opus](https://marcoarment.github.io/velvet-mp3-comparisons/). Your audio stays on your device.
+
 Run these commands from the project root to build and test the standalone page.
 
 ```sh
@@ -91,8 +93,8 @@ To embed the encoder, import `load` from [`web/velvetmp3.js`](web/velvetmp3.js) 
 
 ## Quality
 
-The [interactive comparison](VELVET-COMPARISON.html) lets you switch metrics, filter by clip type and
-inspect individual encodes. On GitHub, download the HTML file and open it in a browser. It works offline.
+The [interactive comparison](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) lets you switch metrics, filter by clip type and
+inspect individual encodes. For offline use, save the [standalone HTML file](VELVET-COMPARISON.html).
 The [method and results](benchmarks/README.md) cover 3,264 encodes of 56 clips. All scores are predictions.
 
 ### Constant bitrate
@@ -120,7 +122,7 @@ magnitude noise-to-mask ratio (NMR). FLAME had the lower CDPAM distance. Arrows 
 
 ### High-quality music
 
-The [music comparison](VELVET-COMPARISON.html#music) uses 32 separate stereo excerpts. The graphs below
+The [music comparison](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music) uses 32 separate stereo excerpts. The graphs below
 show encodes averaging at least 160 kbps. The vertical line marks **LAME V0 at 248.7 kbps**.
 Velvet V0 averaged 255.8 kbps, so we also tested Velvet V0.212 and Opus at a target of 248.004 kbps
 to match LAME V0’s total file size.
