@@ -88,8 +88,8 @@ pub struct Info<'a> {
     pub lowpass: f32,
 }
 
-const CRC16_TABLE: [u16; 256] = {
-    let mut t = [0u16; 256];
+const CRC16_TABLES: [[u16; 256]; 8] = {
+    let mut t = [[0u16; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u16;
@@ -98,15 +98,38 @@ const CRC16_TABLE: [u16; 256] = {
             c = (c >> 1) ^ if c & 1 == 1 { 0xa001 } else { 0 };
             k += 1;
         }
-        t[i] = c;
+        t[0][i] = c;
         i += 1;
+    }
+    let mut s = 1;
+    while s < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        s += 1;
     }
     t
 };
 
 pub fn crc16(mut crc: u16, data: &[u8]) -> u16 {
-    for &b in data {
-        crc = (crc >> 8) ^ CRC16_TABLE[((crc as u8) ^ b) as usize];
+    let chunks = data.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let lo = crc ^ u16::from_le_bytes([c[0], c[1]]);
+        crc = CRC16_TABLES[7][(lo & 0xff) as usize]
+            ^ CRC16_TABLES[6][(lo >> 8) as usize]
+            ^ CRC16_TABLES[5][c[2] as usize]
+            ^ CRC16_TABLES[4][c[3] as usize]
+            ^ CRC16_TABLES[3][c[4] as usize]
+            ^ CRC16_TABLES[2][c[5] as usize]
+            ^ CRC16_TABLES[1][c[6] as usize]
+            ^ CRC16_TABLES[0][c[7] as usize];
+    }
+    for &b in rem {
+        crc = (crc >> 8) ^ CRC16_TABLES[0][((crc as u8) ^ b) as usize];
     }
     crc
 }

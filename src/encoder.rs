@@ -235,16 +235,30 @@ impl Shared {
                 *a = (e * MODEL * (t / e.max(1e-9))).max(self.quiet_short[b / 3] * q_scale);
             }
         } else {
-            for (b, a) in out[..nbands].iter_mut().enumerate() {
-                let e = p.energy_long[ch][b];
-                let t = p.allowed_long[ch][b];
-                *a = (e * MODEL * (t / e.max(1e-9))).max(self.quiet_long[b] * q_scale);
+            let en = &p.energy_long[ch][..nbands];
+            let al = &p.allowed_long[ch][..nbands];
+            let ql = &self.quiet_long[..nbands];
+            let mut b = 0;
+            while b + 4 <= nbands {
+                for l in 0..4 {
+                    let bi = b + l;
+                    let e = en[bi];
+                    let t = al[bi];
+                    out[bi] = (e * MODEL * (t / e.max(1e-9))).max(ql[bi] * q_scale);
+                }
+                b += 4;
+            }
+            while b < nbands {
+                let e = en[b];
+                let t = al[b];
+                out[b] = (e * MODEL * (t / e.max(1e-9))).max(ql[b] * q_scale);
+                b += 1;
             }
         }
         nbands
     }
 
-    fn granule(&self, x: [f32; LINES], frame: &Frame, matter: &[f32; 39], gr: usize, ch: usize, block: Block) -> Granule {
+    fn granule(&self, x: &[f32; LINES], frame: &Frame, matter: &[f32; 39], gr: usize, ch: usize, block: Block) -> Granule {
         let layout = &self.layouts[block as usize];
         let mut allowed = [0f32; 39];
         let nbands = self.allowed_of(frame, gr, ch, block, &mut allowed);
@@ -256,7 +270,8 @@ impl Shared {
         let layout = &self.layouts[block as usize];
         let mut allowed = [0f32; 39];
         let nbands = self.allowed_of(frame, gr, ch, block, &mut allowed);
-        let mut total = 0.0f32;
+        let mut energies = [0f32; 39];
+        let mut widths = [0f32; 39];
         for b in 0..nbands {
             let start = layout.edges[b];
             let end = layout.edges[b + 1];
@@ -264,10 +279,32 @@ impl Shared {
             for &v in &x[start..end] {
                 e += v * v;
             }
-            if e > 1e-20 {
-                let n = (end - start) as f32;
-                total += n * fast_log2(1.0 + e / allowed[b].max(1e-20));
+            energies[b] = e;
+            widths[b] = (end - start) as f32;
+        }
+        let mut terms = [0f32; 39];
+        let mut b = 0;
+        while b + 4 <= nbands {
+            let mut t4 = [0f32; 4];
+            for (l, slot) in t4.iter_mut().enumerate() {
+                let bi = b + l;
+                let e = energies[bi];
+                let v = widths[bi] * fast_log2(1.0 + e / allowed[bi].max(1e-20));
+                *slot = if e > 1e-20 { v } else { 0.0 };
             }
+            terms[b..b + 4].copy_from_slice(&t4);
+            b += 4;
+        }
+        while b < nbands {
+            let e = energies[b];
+            if e > 1e-20 {
+                terms[b] = widths[b] * fast_log2(1.0 + e / allowed[b].max(1e-20));
+            }
+            b += 1;
+        }
+        let mut total = 0.0f32;
+        for &t in &terms[..nbands] {
+            total += t;
         }
         total
     }
@@ -351,15 +388,15 @@ impl Shared {
                 keep = [true, false];
                 sets[0].reserve(4);
                 for (gr, &block) in blocks.iter().enumerate() {
-                    sets[0].push(self.granule(lr_lines[gr][0], psy, &matters[gr], gr, 0, block));
-                    sets[0].push(self.granule(lr_lines[gr][1], psy, &matters[gr], gr, 1, block));
+                    sets[0].push(self.granule(&lr_lines[gr][0], psy, &matters[gr], gr, 0, block));
+                    sets[0].push(self.granule(&lr_lines[gr][1], psy, &matters[gr], gr, 1, block));
                 }
             } else {
                 keep = [false, true];
                 sets[1].reserve(4);
                 for (gr, &block) in blocks.iter().enumerate() {
-                    sets[1].push(self.granule(ms_lines[gr][0], psy, &matters[gr], gr, 2, block));
-                    sets[1].push(self.granule(ms_lines[gr][1], psy, &matters[gr], gr, 3, block));
+                    sets[1].push(self.granule(&ms_lines[gr][0], psy, &matters[gr], gr, 2, block));
+                    sets[1].push(self.granule(&ms_lines[gr][1], psy, &matters[gr], gr, 3, block));
                 }
             }
         } else {
@@ -391,15 +428,15 @@ impl Shared {
                     }
                 }
                 for (ch, x) in lines[..channels].iter().enumerate() {
-                    sets[0].push(self.granule(*x, psy, &matter, gr, ch, block));
+                    sets[0].push(self.granule(x, psy, &matter, gr, ch, block));
                 }
                 if channels == 2 {
                     let [l, r] = &lines;
                     const H: f32 = core::f32::consts::FRAC_1_SQRT_2;
                     let m = core::array::from_fn(|i| (l[i] + r[i]) * H);
                     let s = core::array::from_fn(|i| (l[i] - r[i]) * H);
-                    sets[1].push(self.granule(m, psy, &matter, gr, 2, block));
-                    sets[1].push(self.granule(s, psy, &matter, gr, 3, block));
+                    sets[1].push(self.granule(&m, psy, &matter, gr, 2, block));
+                    sets[1].push(self.granule(&s, psy, &matter, gr, 3, block));
                 }
             }
             if channels == 2 {
@@ -467,15 +504,15 @@ impl Shared {
                 keep = [true, false];
                 sets[0].reserve(4);
                 for (gr, &block) in blocks.iter().enumerate() {
-                    sets[0].push(self.granule(lr_lines[gr][0], psy, &matters[gr], gr, 0, block));
-                    sets[0].push(self.granule(lr_lines[gr][1], psy, &matters[gr], gr, 1, block));
+                    sets[0].push(self.granule(&lr_lines[gr][0], psy, &matters[gr], gr, 0, block));
+                    sets[0].push(self.granule(&lr_lines[gr][1], psy, &matters[gr], gr, 1, block));
                 }
             } else {
                 keep = [false, true];
                 sets[1].reserve(4);
                 for (gr, &block) in blocks.iter().enumerate() {
-                    sets[1].push(self.granule(ms_lines[gr][0], psy, &matters[gr], gr, 2, block));
-                    sets[1].push(self.granule(ms_lines[gr][1], psy, &matters[gr], gr, 3, block));
+                    sets[1].push(self.granule(&ms_lines[gr][0], psy, &matters[gr], gr, 2, block));
+                    sets[1].push(self.granule(&ms_lines[gr][1], psy, &matters[gr], gr, 3, block));
                 }
             }
         } else {
@@ -511,15 +548,15 @@ impl Shared {
                     }
                 }
                 for (ch, x) in lines[..channels].iter().enumerate() {
-                    sets[0].push(self.granule(*x, psy, &matter, gr, ch, block));
+                    sets[0].push(self.granule(x, psy, &matter, gr, ch, block));
                 }
                 if channels == 2 {
                     let [l, r] = &lines;
                     const H: f32 = core::f32::consts::FRAC_1_SQRT_2;
                     let m = core::array::from_fn(|i| (l[i] + r[i]) * H);
                     let s = core::array::from_fn(|i| (l[i] - r[i]) * H);
-                    sets[1].push(self.granule(m, psy, &matter, gr, 2, block));
-                    sets[1].push(self.granule(s, psy, &matter, gr, 3, block));
+                    sets[1].push(self.granule(&m, psy, &matter, gr, 2, block));
+                    sets[1].push(self.granule(&s, psy, &matter, gr, 3, block));
                 }
             }
             if channels == 2 {
@@ -584,6 +621,21 @@ impl Shared {
         Analysis { sets, blocks, guess, lowest }
     }
 
+    /// Extend an existing CBR `Analysis` down to `lowest = 0` in-place without re-running subbands/MDCT/Granule::new.
+    fn reanalyze_lowest0(&self, a: Analysis) -> Analysis {
+        let Analysis { mut sets, blocks, .. } = a;
+        let keep = [
+            !sets[0].is_empty() && sets[0][0].is_measured(),
+            sets.len() > 1 && !sets[1].is_empty() && sets[1][0].is_measured(),
+        ];
+        let hi_price = (!self.vbr).then(|| self.prices[14.min(LEVELS - 2)]);
+        let floor = self.prices[0] * self.tables.shape.refine;
+        for (set, _) in sets.iter_mut().zip(keep).filter(|(_, keep)| *keep) {
+            set.iter_mut().for_each(|g| g.extend_measure(floor, hi_price));
+        }
+        self.analyze_finish(sets, blocks, keep, None, 0)
+    }
+
     /// Everything about frame `f` that does not depend on its level.
     /// `sb`: precomputed subband samples `[channel][0..3]` for granules `2*f..=2*f+2`.
     /// `lowest`: first level that is worth a look.
@@ -602,8 +654,15 @@ impl Shared {
         let level = self.prices.partition_point(|&p| p < price * 0.92).min(LEVELS - 1).max(a.lowest);
         let code = |ms: bool| {
             let ms = if a.sets[ms as usize].is_empty() { !ms } else { ms };
-            let choice: Vec<Choice> =
-                a.sets[ms as usize].iter().map(|g| if price >= DEAR { g.nothing() } else { g.fit(price, full) }).collect();
+            let grs = &a.sets[ms as usize];
+            let mut choice = vec![Choice::default(); grs.len()];
+            for (g, c) in grs.iter().zip(&mut choice) {
+                if price >= DEAR {
+                    g.nothing_into(c);
+                } else {
+                    g.fit_into(price, full, c);
+                }
+            }
             let bits: usize = choice.iter().map(|c| c.bits).sum();
             let distortion = choice.iter().map(|c| c.distortion).sum();
             Level { ms, point: Point { level, bytes: bits.div_ceil(8), distortion }, choice }
@@ -806,7 +865,7 @@ impl Shared {
             for (i, &s) in c.sf[..n].iter().enumerate() {
                 w.put(s as u32, if i < split { x } else { y });
             }
-            huffman::write(w, &g.x, &c.ix, &c.coding, g.layout.long_edges);
+            huffman::write(w, &g.neg, &c.ix, &c.coding, g.layout.long_edges);
             assert_eq!(w.len() - start, c.bits, "bit count");
         }
         w.align();
@@ -960,82 +1019,149 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
 /// `held`: bytes in the reservoir before the first frame.
 fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: usize) -> Vec<usize> {
     let states = reservoir + 1;
-    let mut cost = vec![f32::INFINITY; states];
+    debug_assert!(states <= RESERVOIR + 1);
+    let mut cost_buf = [f32::INFINITY; RESERVOIR + 1];
+    let mut next_buf = [f32::INFINITY; RESERVOIR + 1];
+    let (mut cost, mut next) = (&mut cost_buf[..states], &mut next_buf[..states]);
     cost[held] = 0.0;
     let mut active_lo = held;
     let mut active_hi = held;
     let mut from = vec![0u8; states * frames.len()];
     let mut full = Vec::with_capacity(frames.len()); // state before a full reservoir
-    let mut next = vec![f32::INFINITY; states];
-    let mut pick = vec![0u32; states]; // as wide as the costs, which is faster
-    let mut suf_min = vec![f32::INFINITY; states];
-    let mut suf_idx = vec![0usize; states];
+    let mut pick = [0u32; RESERVOIR + 1];
+    let mut clamps: Vec<(u16, u16)> = Vec::with_capacity(64);
+    let mut spans: Vec<(usize, usize, usize, f32, u32)> = Vec::with_capacity(64);
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn update_span(cost: &[f32], next: &mut [f32], pick: &mut [u32], r_off: usize, to_lo: usize, to_hi: usize, dist: f32, idx: u32) {
+        let len = to_hi - to_lo;
+        let cs = &cost[r_off..r_off + len];
+        let ns = &mut next[to_lo..to_hi];
+        let ps = &mut pick[to_lo..to_hi];
+        for ((&c, nxt), pk) in cs.iter().zip(ns.iter_mut()).zip(ps.iter_mut()) {
+            let old_n = *nxt;
+            let old_p = *pk;
+            let v = c + dist;
+            let mask = 0u32.wrapping_sub((v < old_n) as u32);
+            *nxt = f32::from_bits((v.to_bits() & mask) | (old_n.to_bits() & !mask));
+            *pk = (idx & mask) | (old_p & !mask);
+        }
+    }
     for ((points, &cap), back) in frames.iter().zip(capacity).zip(from.chunks_exact_mut(states)) {
         next.fill(f32::INFINITY);
-        // Precompute suffix minimum over active_lo..=active_hi once per frame so reservoir clamping is O(1).
-        let mut smin = f32::INFINITY;
-        let mut sidx = active_hi;
-        for r in (active_lo..=active_hi).rev() {
-            let c = cost[r];
-            if c <= smin {
-                smin = c;
-                sidx = r;
-            }
-            suf_min[r] = smin;
-            suf_idx[r] = sidx;
-        }
-        let mut top = 0;
+        clamps.clear();
+        spans.clear();
         let mut next_lo = states;
         let mut next_hi = 0usize;
         for (i, p) in points.iter().enumerate() {
             if !p.distortion.is_finite() {
                 continue;
             }
-            // Active states r in [active_lo..=active_hi] that can afford p.bytes (r + cap >= p.bytes)
             let min_r = p.bytes.saturating_sub(cap);
             let r_start = active_lo.max(min_r);
             if r_start > active_hi {
                 continue;
             }
-            // Split into r where r + cap - p.bytes < reservoir, and r where it clamps to reservoir.
             let to_start = r_start + cap - p.bytes;
             if to_start < reservoir {
                 let n = (reservoir - to_start).min(active_hi - r_start + 1);
-                let dist = p.distortion;
-                let idx = i as u32;
-                let cs = &cost[r_start..r_start + n];
-                let ns = &mut next[to_start..to_start + n];
-                let ps = &mut pick[to_start..to_start + n];
-                let mut c_ch = cs.chunks_exact(8);
-                let mut n_ch = ns.chunks_exact_mut(8);
-                let mut p_ch = ps.chunks_exact_mut(8);
-                for ((cc, nn), pp) in (&mut c_ch).zip(&mut n_ch).zip(&mut p_ch) {
-                    for k in 0..8 {
-                        let v = cc[k] + dist;
-                        let less = v < nn[k];
-                        nn[k] = if less { v } else { nn[k] };
-                        pp[k] = if less { idx } else { pp[k] };
-                    }
-                }
-                for ((c, nxt), pk) in c_ch.remainder().iter().zip(n_ch.into_remainder()).zip(p_ch.into_remainder()) {
-                    let v = *c + dist;
-                    let less = v < *nxt;
-                    *nxt = if less { v } else { *nxt };
-                    *pk = if less { idx } else { *pk };
-                }
+                let to_end = to_start + n;
+                spans.push((r_start, to_start, to_end, p.distortion, i as u32));
                 next_lo = next_lo.min(to_start);
-                next_hi = next_hi.max(to_start + n - 1);
+                next_hi = next_hi.max(to_end - 1);
             }
             let clamp_start = r_start.max((reservoir + p.bytes).saturating_sub(cap));
             if clamp_start <= active_hi {
-                let least = suf_min[clamp_start];
-                if least + p.distortion < next[reservoir] {
-                    next[reservoir] = least + p.distortion;
-                    pick[reservoir] = i as u32;
-                    top = suf_idx[clamp_start];
-                    next_lo = next_lo.min(reservoir);
-                    next_hi = reservoir;
+                clamps.push((clamp_start as u16, i as u16));
+            }
+        }
+        // Batch 4 points at a time over their common overlapping `to` range (4x fewer next/pick loads & stores).
+        let mut sp_chunks = spans.chunks_exact(4);
+        for ch in &mut sp_chunks {
+            let (r0, ts0, te0, d0, i0) = ch[0];
+            let (r1, ts1, te1, d1, i1) = ch[1];
+            let (r2, ts2, te2, d2, i2) = ch[2];
+            let (r3, ts3, te3, d3, i3) = ch[3];
+            let ov_lo = ts0.max(ts1).max(ts2).max(ts3);
+            let ov_hi = te0.min(te1).min(te2).min(te3);
+            if ov_lo + 8 <= ov_hi {
+                for &(rs, ts, te, d, idx) in ch {
+                    if ts < ov_lo {
+                        update_span(cost, next, &mut pick, rs, ts, ov_lo, d, idx);
+                    }
+                    if ov_hi < te {
+                        update_span(cost, next, &mut pick, rs + (ov_hi - ts), ov_hi, te, d, idx);
+                    }
                 }
+                let len = ov_hi - ov_lo;
+                let c0 = &cost[r0 + (ov_lo - ts0)..r0 + (ov_lo - ts0) + len];
+                let c1 = &cost[r1 + (ov_lo - ts1)..r1 + (ov_lo - ts1) + len];
+                let c2 = &cost[r2 + (ov_lo - ts2)..r2 + (ov_lo - ts2) + len];
+                let c3 = &cost[r3 + (ov_lo - ts3)..r3 + (ov_lo - ts3) + len];
+                let ns = &mut next[ov_lo..ov_hi];
+                let ps = &mut pick[ov_lo..ov_hi];
+                for (((((&a0, &a1), &a2), &a3), nxt), pk) in c0.iter().zip(c1).zip(c2).zip(c3).zip(ns.iter_mut()).zip(ps.iter_mut()) {
+                    let mut bn = *nxt;
+                    let mut bp = *pk;
+                    let v0 = a0 + d0;
+                    let m0 = 0u32.wrapping_sub((v0 < bn) as u32);
+                    bn = f32::from_bits((v0.to_bits() & m0) | (bn.to_bits() & !m0));
+                    bp = (i0 & m0) | (bp & !m0);
+                    let v1 = a1 + d1;
+                    let m1 = 0u32.wrapping_sub((v1 < bn) as u32);
+                    bn = f32::from_bits((v1.to_bits() & m1) | (bn.to_bits() & !m1));
+                    bp = (i1 & m1) | (bp & !m1);
+                    let v2 = a2 + d2;
+                    let m2 = 0u32.wrapping_sub((v2 < bn) as u32);
+                    bn = f32::from_bits((v2.to_bits() & m2) | (bn.to_bits() & !m2));
+                    bp = (i2 & m2) | (bp & !m2);
+                    let v3 = a3 + d3;
+                    let m3 = 0u32.wrapping_sub((v3 < bn) as u32);
+                    *nxt = f32::from_bits((v3.to_bits() & m3) | (bn.to_bits() & !m3));
+                    *pk = (i3 & m3) | (bp & !m3);
+                }
+            } else {
+                for &(rs, ts, te, d, idx) in ch {
+                    update_span(cost, next, &mut pick, rs, ts, te, d, idx);
+                }
+            }
+        }
+        for &(rs, ts, te, d, idx) in sp_chunks.remainder() {
+            update_span(cost, next, &mut pick, rs, ts, te, d, idx);
+        }
+        let mut top = 0;
+        if !clamps.is_empty() {
+            clamps.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut cursor = active_hi + 1;
+            let mut smin = f32::INFINITY;
+            let mut best_val = f32::INFINITY;
+            let mut best_i = usize::MAX;
+            let mut best_clamp = 0usize;
+            let mut best_smin = f32::INFINITY;
+            for &(cs_u16, idx_u16) in &clamps {
+                let cs = cs_u16 as usize;
+                if cs < cursor {
+                    let seg_min = cost[cs..cursor].iter().copied().fold(f32::INFINITY, f32::min);
+                    if seg_min < smin {
+                        smin = seg_min;
+                    }
+                    cursor = cs;
+                }
+                let idx = idx_u16 as usize;
+                let cand = smin + points[idx].distortion;
+                if cand < best_val || (cand == best_val && idx < best_i) {
+                    best_val = cand;
+                    best_i = idx;
+                    best_clamp = cs;
+                    best_smin = smin;
+                }
+            }
+            if best_val < next[reservoir] {
+                next[reservoir] = best_val;
+                pick[reservoir] = best_i as u32;
+                top = best_clamp + cost[best_clamp..=active_hi].iter().position(|&c| c == best_smin).unwrap_or(0);
+                next_lo = next_lo.min(reservoir);
+                next_hi = reservoir;
             }
         }
         for (b, &p) in back[next_lo..=next_hi].iter_mut().zip(&pick[next_lo..=next_hi]) {
@@ -2261,7 +2387,7 @@ impl Encoder {
     fn constant(&mut self, kbps: u32, chunk: usize, known: usize) -> Vec<Level> {
         let (first, threads, reservoir) = (self.first, self.threads, self.reservoir(kbps));
         let capacity: Vec<usize> = (first..first + known).map(|f| self.room(kbps, self.padding(f))).collect();
-        let (shared, input) = (&self.shared, &self.input);
+        let shared = &self.shared;
         // `near`: consider only levels close to this one, and the last.
         // Prune dominated points (never pruning the emergency exit LEVELS - 1) for exact faster DP.
         let prune_points = |pts: &mut Vec<Point>| {
@@ -2302,30 +2428,34 @@ impl Encoder {
             chosen = allocate(&points, &capacity, self.held, reservoir);
             let mut want: Vec<usize> = points.iter().zip(&chosen).map(|(p, &c)| p[c].level).collect();
             if round < 2 {
-                // frames that could use more bits than expected
+                // frames that could use more bits than expected: extend existing analysis down to lowest = 0 in-place
                 let few: Vec<usize> = (0..known).filter(|&i| self.ahead[i].lowest > 0 && want[i] <= self.ahead[i].lowest + 1).collect();
-                let new = parallel(few.len(), threads, |k| {
-                    let f = first + few[k];
-                    let mut sbs = [[[[0.0f32; 18]; 32]; 3]; 2];
-                    for (ch, s) in sbs[..shared.channels].iter_mut().enumerate() {
-                        for (i, s) in s.iter_mut().enumerate() {
-                            shared.bank.subbands(input.at(ch, BASE + (2 * f + i) * LINES, LINES + 480), s);
+                if !few.is_empty() {
+                    let placeholder = || Analysis { sets: Vec::new(), blocks: [Block::Long; 2], guess: [Guess::default(); LEVELS], lowest: 0 };
+                    let mut taken: Vec<Option<Analysis>> = few.iter().map(|&i| Some(core::mem::replace(&mut self.ahead[i], placeholder()))).collect();
+                    #[cfg(feature = "std")]
+                    let new = if threads <= 1 || few.len() <= 1 {
+                        taken.into_iter().map(|a| shared.reanalyze_lowest0(a.unwrap())).collect::<Vec<_>>()
+                    } else {
+                        let items: Vec<Analysis> = taken.iter_mut().map(|a| a.take().unwrap()).collect();
+                        let mutex_items: Vec<_> = items.into_iter().map(std::sync::Mutex::new).collect();
+                        parallel(mutex_items.len(), threads, |k| {
+                            let a = core::mem::replace(&mut *mutex_items[k].lock().unwrap(), placeholder());
+                            shared.reanalyze_lowest0(a)
+                        })
+                    };
+                    #[cfg(not(feature = "std"))]
+                    let new: Vec<Analysis> = {
+                        let _ = threads;
+                        taken.iter_mut().map(|a| shared.reanalyze_lowest0(a.take().unwrap())).collect()
+                    };
+                    for (&i, a) in few.iter().zip(new) {
+                        points[i] = guesses(&a, self.bias, None);
+                        self.ahead[i] = a;
+                        if i < chunk {
+                            tried[i].clear();
                         }
                     }
-                    if shared.channels == 2 {
-                        shared.analyze(&[&sbs[0][..], &sbs[1][..]], &self.psy[few[k]], &self.surge[few[k]], 0)
-                    } else {
-                        shared.analyze(&[&sbs[0][..]], &self.psy[few[k]], &self.surge[few[k]], 0)
-                    }
-                });
-                for (&i, a) in few.iter().zip(new) {
-                    points[i] = guesses(&a, self.bias, None);
-                    self.ahead[i] = a;
-                    if i < chunk {
-                        tried[i].clear();
-                    }
-                }
-                if !few.is_empty() {
                     round += 1;
                     continue;
                 }
@@ -2405,13 +2535,21 @@ impl Encoder {
             // being written, offer the allocator only actual, measured choices.
             let paths: Vec<_> = tried.iter().enumerate().map(|(i, t)| combinations(t, levels[i], &mut points[i])).collect();
             let selected = allocate(&points, &capacity, self.held, reservoir);
-            tried.into_iter().enumerate().map(|(i, t)| {
+            tried.into_iter().enumerate().map(|(i, mut t)| {
                 let path = paths[i][selected[i]];
                 let point = points[i][selected[i]];
                 levels[i] = point.level;
-                let ms = t[path[0]].ms;
-                let choice = (0..2 * shared.channels).map(|k| t[path[k]].choice[k].clone()).collect();
-                Level { ms, point, choice }
+                let n = 2 * shared.channels;
+                let p0 = path[0];
+                if path[1..n].iter().all(|&p| p == p0) {
+                    let mut lvl = t.swap_remove(p0);
+                    lvl.point = point;
+                    lvl
+                } else {
+                    let ms = t[p0].ms;
+                    let choice = (0..n).map(|k| core::mem::take(&mut t[path[k]].choice[k])).collect();
+                    Level { ms, point, choice }
+                }
             }).collect()
         };
         levels.sort_unstable();

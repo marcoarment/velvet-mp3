@@ -64,6 +64,20 @@ Legal streams that common decoders get wrong; the encoder never writes them, and
   `src/ffi.rs`). That interface was removed on 2026-12-29, when the model became part of this encoder.
 - The speed work of 2026-12-29 (vector code on the processor, and the Apple acceleration) was written by an agent with
   exposure to LAME's source. It was reviewed for similarity to LAME on 2026-12-30, and nothing was found.
+- The speed work of 2026-12-31 was compared with the sources of LAME, Shine, Helix, twolame, mpg123, libmad and FFmpeg
+  on the same day. One routine reads like LAME's: the CRC-16 of the Info header (`crc16` in `info.rs`), which LAME
+  computes the same way in `CRC_update_lookup`. Both are the published "slicing-by-8" method (Kounavis and Berry, Intel,
+  "Novel Table Lookup-Based Algorithms for High-Performance CRC Generation", IEEE Transactions on Computers, 2008),
+  and for this checksum the method leaves no choice in the form:
+  - The header format fixes the checksum: CRC-16 with the polynomial 0xA001 (reflected 0x8005), low bit first.
+  - Eight bytes per step need eight tables, where table `s` is the CRC of a byte followed by `s` zero bytes. Each follows
+    from the one before by the one-table step, `t[s][i] = (t[s-1][i] >> 8) ^ t[0][t[s-1][i] & 0xff]`.
+  - The state is 16 bits wide, so it can only enter the first two bytes of the eight; the other six index their tables
+    directly. The first byte has seven bytes after it and takes table 7, and so on down to table 0 for the last.
+  - Fewer than eight bytes at the end are left to the one-table loop, which is the textbook form that release 0.1.0 used for every byte.
+
+  Any correct eight-table CRC-16 of this kind has these lines, whatever the order they are written in. The tables are
+  computed at compile time from the polynomial; nothing is copied from LAME's table of constants.
 - The history before 2026-12-30 was not published: the repository starts from the state of that day.
 - The threshold in quiet follows the loudness of the passage (`quiet_level`, `quiet_slope`, `quiet_release`). That idea is
   publicly documented behaviour of other encoders; the formula and the constants are Velvet MP3's own.

@@ -8,9 +8,41 @@ use crate::huffman::{self, Coding, Packed, MAX_VALUE};
 use crate::math::{self, Portable};
 use crate::params::Shape;
 use crate::spectrum::{fast_exp2, fast_log2, fma};
-use crate::tables::{HUFF_BOOK, LINBITS, PRETAB, QUAD_LEN, SFB_LONG, SFB_SHORT, SLEN};
+use crate::tables::{HUFF_BOOK, HUFF_LEN, LINBITS, PRETAB, QUAD_LEN, SFB_LONG, SFB_SHORT, SLEN};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// Total bits (code length + sign bits) for every 4-line count1 quad value in both quad tables.
+static QUAD_BITS: [[u8; 16]; 2] = {
+    let mut out = [[0u8; 16]; 2];
+    let mut t = 0;
+    while t < 2 {
+        let mut v = 0;
+        while v < 16 {
+            out[t][v] = QUAD_LEN[t][v] + (v as u32).count_ones() as u8;
+            v += 1;
+        }
+        t += 1;
+    }
+    out
+};
+
+/// For `max_est == 1`, packs `(pair_bits_table1 as u32) | ((quad_bits_table0 as u32) << 16)`
+/// for every 4-line bitmask `v = (c0 << 3) | (c1 << 2) | (c2 << 1) | c3`.
+static PAIR_QUAD1: [u32; 16] = {
+    let book = HUFF_BOOK[1] as usize;
+    let mut out = [0u32; 16];
+    let mut v = 0usize;
+    while v < 16 {
+        let p0 = ((v >> 3) << 4) | ((v >> 2) & 1);
+        let p1 = (((v >> 1) & 1) << 4) | (v & 1);
+        let pb = (HUFF_LEN[book][p0] + HUFF_LEN[book][p1] + (v as u32).count_ones() as u8) as u32;
+        let qb = QUAD_BITS[0][v] as u32;
+        out[v] = pb | (qb << 16);
+        v += 1;
+    }
+    out
+};
 
 pub const STEPS: usize = 64;
 /// Gains tried for short blocks (needs headroom for 8 * subblock_gain).
@@ -24,6 +56,67 @@ const MAX_BITS: usize = 4095;
 const POLISH: usize = 1;
 /// Size of the table of powers: masks replace the checks of bounds.
 const POWERS: usize = 1 << 14;
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_trim_pair(
+    pow43: &[f32; POWERS],
+    ax0: f32,
+    ax1: f32,
+    a: u16,
+    c: u16,
+    a0: u16,
+    c0: u16,
+    b00: u32,
+    b01: u32,
+    b10: u32,
+    b11: u32,
+    step: f32,
+    slope: (f32, f32),
+    price: f32,
+) -> (u32, [f32; 4], [f32; 4]) {
+    let p4 = [
+        pow43[a as usize & (POWERS - 1)],
+        pow43[c as usize & (POWERS - 1)],
+        pow43[a0 as usize & (POWERS - 1)],
+        pow43[c0 as usize & (POWERS - 1)],
+    ];
+    let ax4 = [ax0, ax1, ax0, ax1];
+    let am = 0u32.wrapping_sub((a > 0) as u32);
+    let cm = 0u32.wrapping_sub((c > 0) as u32);
+    let nz4 = [am, cm, am, cm];
+    let mut e2 = [0f32; 4];
+    let mut y2 = [0f32; 4];
+    let mut cost4 = [0f32; 4];
+    for l in 0..4 {
+        let y = p4[l] * step;
+        let e = ax4[l] - y;
+        let ee = e * e;
+        let yy = y * y;
+        e2[l] = ee;
+        y2[l] = yy;
+        cost4[l] = f32::from_bits((ee * slope.0 - yy * slope.1).to_bits() & nz4[l]);
+    }
+    let lhs = [cost4[2], cost4[2], cost4[0], cost4[0]];
+    let rhs = [cost4[3], cost4[1], cost4[3], cost4[1]];
+    let bits4 = [b00, b01, b10, b11];
+    let mut j4 = [0f32; 4];
+    for l in 0..4 {
+        j4[l] = (lhs[l] + rhs[l]) + price * (bits4[l] as f32);
+    }
+    let mut bj = j4[0];
+    let mut win = 0u32;
+    let c01 = j4[1] < bj;
+    bj = if c01 { j4[1] } else { bj };
+    win = if c01 { 1 } else { win };
+    let c10 = j4[2] < bj;
+    bj = if c10 { j4[2] } else { bj };
+    win = if c10 { 2 } else { win };
+    if j4[3] < bj {
+        win = 3;
+    }
+    (win, e2, y2)
+}
 
 /// One granule's unpolished fit result: `(choice, band_state, d_band)`.
 #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -230,6 +323,12 @@ struct Curve {
     width: f32,
 }
 
+impl Default for Curve {
+    fn default() -> Self {
+        Curve { zero: -200, best_e: i32::MIN, best_price: 0.0, first: STEPS - 1, d: [0.0; STEPS], r: [0.0; STEPS], width: 0.0 }
+    }
+}
+
 #[cfg(all(feature = "apple", target_vendor = "apple"))]
 #[derive(Clone)]
 struct PrebakedVbr {
@@ -249,12 +348,16 @@ struct PrebakedCbrEst {
 pub struct Granule {
     pub layout: Arc<Layout>,
     tables: Arc<Tables>,
-    pub x: [f32; LINES],
+    /// Sign bits `(x[i].to_bits() >> 31) as u8` (576 B vs 2,304 B for `x: [f32; 576]`, 16-wide SIMD pack).
+    pub neg: [u8; LINES],
     /// |x|
     abs_x: [f32; LINES],
     /// |x|^(3/4)
     root: [f32; LINES],
     energy: [f32; 39],
+    /// Peak |x| and |x|^(3/4) per band (populated in `new`/`measure`).
+    peak_x: [f32; 39],
+    peak_root: [f32; 39],
     /// Diffuse bands in the treble, where the level matters more than the lines: see `lift_band`.
     airy: [bool; 39],
     weight: [Weight; 39],
@@ -267,7 +370,11 @@ pub struct Granule {
 
 impl Granule {
     /// `allowed`: noise energy that each band may have; `matter`: weight of each band.
-    pub fn new(x: [f32; LINES], allowed: &[f32], matter: &[f32], side: bool, layout: &Arc<Layout>, tables: &Arc<Tables>) -> Self {
+    pub fn new(x: &[f32; LINES], allowed: &[f32], matter: &[f32], side: bool, layout: &Arc<Layout>, tables: &Arc<Tables>) -> Self {
+        let mut neg = [0u8; LINES];
+        for (dst, &v) in neg.iter_mut().zip(x.iter()) {
+            *dst = (v.to_bits() >> 31) as u8;
+        }
         let mut abs_x = [0f32; LINES];
         let root = [0f32; LINES];
         let shape = &tables.shape;
@@ -275,62 +382,139 @@ impl Granule {
         let gate = |r: f32| shape.loss * if shape.gate > 0.0 { r / (r + shape.gate) } else { (r > 1.0) as u32 as f32 };
         let short = layout.block == Block::Short;
         let mut energy = [0f32; 39];
+        let mut peak_x = [0f32; 39];
+        let peak_root = [0f32; 39];
         let mut airy = [false; 39];
         let mut peak = 1e-20f32;
         for b in 0..nbands {
             let start = layout.edges[b];
             let end = layout.edges[b + 1];
             let mut e = 0f32;
+            let mut px = 0f32;
+            let mut sum = 0f32;
             for i in start..end {
                 let v = x[i];
-                abs_x[i] = v.abs();
+                let av = v.abs();
+                abs_x[i] = av;
+                px = px.max(av);
                 e += v * v;
+                sum += av;
             }
             energy[b] = e;
+            peak_x[b] = px;
             peak = peak.max(e);
             if layout.band_lift[b] && e > 1e-20 {
-                let sum: f32 = abs_x[start..end].iter().sum();
                 airy[b] = sum * sum >= shape.lift_even * (end - start) as f32 * e;
             }
         }
         // smr of the bands, for `mix`
-        let ratio = |b: usize| energy[b] / allowed[b].max(1e-20);
-        let mean = (0..nbands).map(ratio).sum::<f32>() / nbands as f32;
-        let side_loss = side as u32 as f32 * shape.loss_side;
-        let mut weight = [Weight::default(); 39];
+        let mut ratios = [0f32; 39];
+        let mut a_clamped = [0f32; 39];
+        let mut ratio_sum = 0f32;
         for b in 0..nbands {
-            let a = allowed[b];
+            let ac = allowed[b].max(1e-20);
+            let r = energy[b] / ac;
+            a_clamped[b] = ac;
+            ratios[b] = r;
+            ratio_sum += r;
+        }
+        let mean = ratio_sum / nbands as f32;
+        let mean_p1 = mean + 1.0;
+        let side_loss = side as u32 as f32 * shape.loss_side;
+        let base_noise = if short { shape.brief } else { 0.0 };
+        let has_fade = shape.fade != 0.0 || shape.loss_fade != 0.0;
+        let has_mix = shape.mix != 0.0;
+        let has_gate = shape.gate > 0.0;
+        let mut weight = [Weight::default(); 39];
+        let mut b = 0;
+        while b + 4 <= nbands {
+            let mut noise4 = [base_noise; 4];
+            let mut loss4 = [0f32; 4];
+            let mut m4 = [0f32; 4];
+            let mut r4 = [0f32; 4];
+            let mut e4 = [0f32; 4];
+            let mut ac4 = [0f32; 4];
+            for l in 0..4 {
+                let bi = b + l;
+                e4[l] = energy[bi];
+                ac4[l] = a_clamped[bi];
+                r4[l] = ratios[bi];
+                m4[l] = matter[bi];
+                loss4[l] = layout.band_loss_tilt[bi] + side_loss;
+            }
+            if has_fade {
+                for l in 0..4 {
+                    let level = fast_log2((e4[l] / peak).max(1e-8));
+                    noise4[l] += shape.fade * level;
+                    loss4[l] += shape.loss_fade * level;
+                }
+            }
+            if has_mix {
+                for l in 0..4 {
+                    m4[l] *= fast_exp2(shape.mix * fast_log2((r4[l] + 1.0) / mean_p1));
+                }
+            }
+            let mut w_noise = [0f32; 4];
+            let mut w_energy = [0f32; 4];
+            let mut w_loss = [0f32; 4];
+            let mut w_matter = [0f32; 4];
+            for l in 0..4 {
+                let g_val = shape.loss * if has_gate { r4[l] / (r4[l] + shape.gate) } else { (r4[l] > 1.0) as u32 as f32 };
+                w_loss[l] = g_val * fast_exp2(loss4[l]);
+                w_noise[l] = 1.0 / ac4[l];
+                w_energy[l] = if e4[l] > 1e-20 { 1.0 / e4[l] } else { 0.0 };
+                w_matter[l] = m4[l] * fast_exp2(noise4[l]);
+            }
+            for l in 0..4 {
+                let bi = b + l;
+                weight[bi] = Weight {
+                    noise: w_noise[l],
+                    energy: w_energy[l],
+                    scale: layout.band_scale[bi],
+                    loss: w_loss[l],
+                    matter: w_matter[l],
+                    power: layout.band_power[bi],
+                };
+            }
+            b += 4;
+        }
+        while b < nbands {
+            let ac = a_clamped[b];
             let e = energy[b];
+            let r = ratios[b];
             let scale = layout.band_scale[b];
             let mut m = matter[b];
-            let mut noise = if short { shape.brief } else { 0.0 };
+            let mut noise = base_noise;
             let mut loss = layout.band_loss_tilt[b] + side_loss;
-            if shape.fade != 0.0 || shape.loss_fade != 0.0 {
+            if has_fade {
                 let level = fast_log2((e / peak).max(1e-8));
                 noise += shape.fade * level;
                 loss += shape.loss_fade * level;
             }
-            if shape.mix != 0.0 {
-                m *= fast_exp2(shape.mix * fast_log2((ratio(b) + 1.0) / (mean + 1.0)));
+            if has_mix {
+                m *= fast_exp2(shape.mix * fast_log2((r + 1.0) / mean_p1));
             }
-            let loss = gate(e / a.max(1e-20)) * fast_exp2(loss);
+            let loss = gate(r) * fast_exp2(loss);
             let power = layout.band_power[b];
             weight[b] = Weight {
-                noise: 1.0 / a.max(1e-20),
+                noise: 1.0 / ac,
                 energy: if e > 1e-20 { 1.0 / e } else { 0.0 },
                 scale,
                 loss,
                 matter: m * fast_exp2(noise),
                 power,
             };
+            b += 1;
         }
         Granule {
             layout: layout.clone(),
             tables: tables.clone(),
-            x,
+            neg,
             abs_x,
             root,
             energy,
+            peak_x,
+            peak_root,
             airy,
             weight,
             curves: Vec::new(),
@@ -347,17 +531,67 @@ impl Granule {
     pub fn measure(&mut self, floor: f32, target_price: Option<f32>, hi_price: Option<f32>) {
         let nbands = self.layout.nbands;
         let max_line = self.layout.edges[nbands];
-        for i in 0..max_line {
-            let a = math::sqrt32(self.abs_x[i]);
-            self.root[i] = a * math::sqrt32(a);
+        for (dst, &ax) in self.root[..max_line].iter_mut().zip(&self.abs_x[..max_line]) {
+            let a = math::sqrt32(ax);
+            *dst = a * math::sqrt32(a);
         }
-        self.curves = (0..nbands)
-            .map(|b| {
-                let mut c = self.curve(b, floor, target_price, hi_price);
-                self.lift_curve(b, &mut c, target_price, hi_price);
-                c
-            })
-            .collect();
+        for b in 0..nbands {
+            let a = math::sqrt32(self.peak_x[b]);
+            self.peak_root[b] = a * math::sqrt32(a);
+        }
+        let mut curves = alloc::vec![Curve::default(); nbands];
+        let mut sorted_all = [0u64; 193];
+        let mut quad_v = [0u8; 48];
+        for (b, c) in curves.iter_mut().enumerate() {
+            self.curve_into(b, floor, target_price, hi_price, c);
+            self.lift_curve(b, c, target_price, hi_price, &mut sorted_all, &mut quad_v);
+        }
+        self.curves = curves;
+    }
+
+    /// Extend an existing CBR measurement down to a finer `floor` / lower `hi_price` (when `lowest` drops to 0).
+    /// Avoids recomputing `subbands`, MDCT, `Granule::new`, `root`, and already-measured exact steps.
+    pub fn extend_measure(&mut self, floor: f32, hi_price: Option<f32>) {
+        if self.curves.is_empty() {
+            self.measure(floor, None, hi_price);
+            return;
+        }
+        let nbands = self.layout.nbands;
+        let mut curves = core::mem::take(&mut self.curves);
+        let mut sorted_all = [0u64; 193];
+        let mut quad_v = [0u8; 48];
+        for (b, c) in curves.iter_mut().enumerate().take(nbands) {
+            if self.peak_x[b] <= 1e-12 {
+                continue;
+            }
+            let coarse_thresh = hi_price.map_or(f32::MAX, |p_hi| 24.0 * p_hi * c.width);
+            if !self.airy[b] && c.d[STEPS - 1] <= coarse_thresh {
+                // Existing `c.d[c.first..STEPS]` is exact stride-1 and untouched by `lift_curve`; extend downward.
+                let floor_n = floor * c.width;
+                let peak_root = self.peak_root[b];
+                let zero = c.zero;
+                let mut i = c.first;
+                let mut d_zero_4: Option<f32> = None;
+                while i >= 1 {
+                    i -= 1;
+                    let e = zero - (STEPS - 1 - i) as i32;
+                    if e < -UNITY || c.d[i + 1] < floor_n {
+                        break;
+                    }
+                    let (d, r) = self.eval_step(b, e, peak_root, &mut d_zero_4);
+                    if r < 0.0 {
+                        break;
+                    }
+                    c.d[i] = d;
+                    c.r[i] = r;
+                    c.first = i;
+                }
+            } else {
+                self.curve_into(b, floor, None, hi_price, c);
+                self.lift_curve(b, c, None, hi_price, &mut sorted_all, &mut quad_v);
+            }
+        }
+        self.curves = curves;
     }
 
     /// Batched Metal GPU curve measurement across all active granules of a chunk (full exact multi-book Huffman + stride-1),
@@ -712,8 +946,9 @@ impl Granule {
     }
 
     /// Fused single-pass quantization + distortion + Huffman bit estimate (no temporary `ix` buffer).
+    /// Returns `(distortion, bits)`, or `(0.0, -1.0)` if `max_est > MAX_VALUE` (avoids stack sret).
     #[inline]
-    fn eval_step(&self, b: usize, e: i32, peak_root: f32, d_zero_4: &mut Option<f32>) -> Option<(f32, f32)> {
+    fn eval_step(&self, b: usize, e: i32, peak_root: f32, d_zero_4: &mut Option<f32>) -> (f32, f32) {
         let start = self.layout.edges[b];
         let end = self.layout.edges[b + 1];
         let abs_x = &self.abs_x[start..end];
@@ -724,7 +959,7 @@ impl Granule {
         let (step, inv) = (self.tables.step[idx], self.tables.inverse[idx]);
         let max_est = fma(peak_root, inv, round) as i32;
         if max_est > MAX_VALUE as i32 {
-            return None;
+            return (0.0, -1.0);
         }
         if max_est == 0 {
             let d0 = *d_zero_4.get_or_insert_with(|| {
@@ -740,9 +975,8 @@ impl Granule {
                 }
                 self.distortion(b, noise[0] + noise[1] + noise[2] + noise[3], 0.0)
             });
-            return Some((d0, (n / 4) as f32));
+            return (d0, (n / 4) as f32);
         }
-        let (mut noise, mut left) = ([0f32; 4], [0f32; 4]);
         let pow43 = &self.tables.pow43;
         let len_sign = &self.tables.packed.len_sign;
         let xs = abs_x.chunks_exact(4);
@@ -752,73 +986,63 @@ impl Granule {
 
         // Single-book `[u8; 256]` Huffman bit estimate per max class (256 B L1 table vs 4 KB `w` tables;
         // `finish()` still runs 100% exact multi-book `huffman::plan`).
-        let r_bits: u32 = match max_est {
+        let (n_sum, l_sum, r_bits): (f32, f32, u32) = match max_est {
             1 => {
-                let ls = &len_sign[HUFF_BOOK[1] as usize];
-                let mut pb = 0u32;
+                let s2 = step * step;
+                let step_bits = step.to_bits();
+                let s2_bits = s2.to_bits();
+                let mut noise = [0f32; 4];
+                let mut left = [0f32; 4];
+                let mut pq = 0u32;
+                for (ax, r) in xs.zip(rs) {
+                    let mut mask = [0u32; 4];
+                    for k in 0..4 {
+                        mask[k] = 0u32.wrapping_sub((fma(r[k], inv, round) >= 1.0) as u32);
+                    }
+                    let mut yv = [0f32; 4];
+                    for k in 0..4 {
+                        yv[k] = f32::from_bits(step_bits & mask[k]);
+                    }
+                    let mut l2 = [0f32; 4];
+                    for k in 0..4 {
+                        l2[k] = f32::from_bits(s2_bits & mask[k]);
+                    }
+                    let mut dv = [0f32; 4];
+                    for k in 0..4 {
+                        dv[k] = ax[k] - yv[k];
+                    }
+                    for k in 0..4 {
+                        noise[k] = fma(dv[k], dv[k], noise[k]);
+                    }
+                    for k in 0..4 {
+                        left[k] += l2[k];
+                    }
+                    let qi = (((mask[0] & 8) | (mask[1] & 4)) | ((mask[2] & 2) | (mask[3] & 1))) as usize;
+                    pq += PAIR_QUAD1[qi];
+                }
                 if rem_x.is_empty() {
-                    let mut qb = 0u32;
-                    for (ax, r) in xs.zip(rs) {
-                        let c0 = fma(r[0], inv, round) as u32;
-                        let c1 = fma(r[1], inv, round) as u32;
-                        let c2 = fma(r[2], inv, round) as u32;
-                        let c3 = fma(r[3], inv, round) as u32;
-                        let y0 = if c0 != 0 { step } else { 0.0 };
-                        let y1 = if c1 != 0 { step } else { 0.0 };
-                        let y2 = if c2 != 0 { step } else { 0.0 };
-                        let y3 = if c3 != 0 { step } else { 0.0 };
-                        let (d0, d1, d2, d3) = (ax[0] - y0, ax[1] - y1, ax[2] - y2, ax[3] - y3);
-                        noise[0] = fma(d0, d0, noise[0]);
-                        noise[1] = fma(d1, d1, noise[1]);
-                        noise[2] = fma(d2, d2, noise[2]);
-                        noise[3] = fma(d3, d3, noise[3]);
-                        left[0] = fma(y0, y0, left[0]);
-                        left[1] = fma(y1, y1, left[1]);
-                        left[2] = fma(y2, y2, left[2]);
-                        left[3] = fma(y3, y3, left[3]);
-                        let p0 = ((c0 << 4) | c1) as usize & 255;
-                        let p1 = ((c2 << 4) | c3) as usize & 255;
-                        pb += ls[p0] as u32 + ls[p1] as u32;
-                        let qi = ((c0 << 3) | (c1 << 2) | (c2 << 1) | c3) as usize & 15;
-                        qb += QUAD_LEN[0][qi] as u32 + qi.count_ones();
-                    }
-                    pb.min(qb)
+                    (
+                        noise[0] + noise[1] + noise[2] + noise[3],
+                        left[0] + left[1] + left[2] + left[3],
+                        (pq & 0xffff).min(pq >> 16),
+                    )
                 } else {
-                    for (ax, r) in xs.zip(rs) {
-                        let c0 = fma(r[0], inv, round) as u32;
-                        let c1 = fma(r[1], inv, round) as u32;
-                        let c2 = fma(r[2], inv, round) as u32;
-                        let c3 = fma(r[3], inv, round) as u32;
-                        let y0 = if c0 != 0 { step } else { 0.0 };
-                        let y1 = if c1 != 0 { step } else { 0.0 };
-                        let y2 = if c2 != 0 { step } else { 0.0 };
-                        let y3 = if c3 != 0 { step } else { 0.0 };
-                        let (d0, d1, d2, d3) = (ax[0] - y0, ax[1] - y1, ax[2] - y2, ax[3] - y3);
-                        noise[0] = fma(d0, d0, noise[0]);
-                        noise[1] = fma(d1, d1, noise[1]);
-                        noise[2] = fma(d2, d2, noise[2]);
-                        noise[3] = fma(d3, d3, noise[3]);
-                        left[0] = fma(y0, y0, left[0]);
-                        left[1] = fma(y1, y1, left[1]);
-                        left[2] = fma(y2, y2, left[2]);
-                        left[3] = fma(y3, y3, left[3]);
-                        let p0 = ((c0 << 4) | c1) as usize & 255;
-                        let p1 = ((c2 << 4) | c3) as usize & 255;
-                        pb += ls[p0] as u32 + ls[p1] as u32;
-                    }
-                    if rem_x.len() >= 2 {
-                        let c0 = fma(rem_r[0], inv, round) as u32;
-                        let c1 = fma(rem_r[1], inv, round) as u32;
+                    let mut pb = pq & 0xffff;
+                    let (n_sum, l_sum) = if rem_x.len() >= 2 {
+                        let c0 = (fma(rem_r[0], inv, round) >= 1.0) as u32;
+                        let c1 = (fma(rem_r[1], inv, round) >= 1.0) as u32;
                         let y0 = if c0 != 0 { step } else { 0.0 };
                         let y1 = if c1 != 0 { step } else { 0.0 };
                         let (d0, d1) = (rem_x[0] - y0, rem_x[1] - y1);
-                        noise[0] = fma(d0, d0, noise[0]);
-                        noise[1] = fma(d1, d1, noise[1]);
-                        left[0] = fma(y0, y0, left[0]);
-                        left[1] = fma(y1, y1, left[1]);
-                        pb += ls[((c0 << 4) | c1) as usize & 255] as u32;
-                    }
-                    pb
+                        pb += len_sign[HUFF_BOOK[1] as usize][((c0 << 4) | c1) as usize & 255] as u32;
+                        (
+                            (noise[0] + d0 * d0) + (noise[1] + d1 * d1) + noise[2] + noise[3],
+                            (left[0] + y0 * y0) + (left[1] + y1 * y1) + left[2] + left[3],
+                        )
+                    } else {
+                        (noise[0] + noise[1] + noise[2] + noise[3], left[0] + left[1] + left[2] + left[3])
+                    };
+                    (n_sum, l_sum, pb)
                 }
             }
             2..=15 => {
@@ -830,25 +1054,30 @@ impl Granule {
                     _ => 13,
                 };
                 let ls = &len_sign[HUFF_BOOK[table] as usize];
+                let mut noise = [0f32; 4];
+                let mut left = [0f32; 4];
                 let (mut b0, mut b1) = (0u32, 0u32);
                 for (ax, r) in xs.zip(rs) {
-                    let c0 = (fma(r[0], inv, round) as usize) & 15;
-                    let c1 = (fma(r[1], inv, round) as usize) & 15;
-                    let c2 = (fma(r[2], inv, round) as usize) & 15;
-                    let c3 = (fma(r[3], inv, round) as usize) & 15;
-                    let y0 = pow43[c0] * step;
-                    let y1 = pow43[c1] * step;
-                    let y2 = pow43[c2] * step;
-                    let y3 = pow43[c3] * step;
-                    let (d0, d1, d2, d3) = (ax[0] - y0, ax[1] - y1, ax[2] - y2, ax[3] - y3);
-                    noise[0] = fma(d0, d0, noise[0]);
-                    noise[1] = fma(d1, d1, noise[1]);
-                    noise[2] = fma(d2, d2, noise[2]);
-                    noise[3] = fma(d3, d3, noise[3]);
-                    left[0] = fma(y0, y0, left[0]);
-                    left[1] = fma(y1, y1, left[1]);
-                    left[2] = fma(y2, y2, left[2]);
-                    left[3] = fma(y3, y3, left[3]);
+                    let mut cv = [0u32; 4];
+                    for k in 0..4 {
+                        cv[k] = (fma(r[k], inv, round) as u32) & 15;
+                    }
+                    let (c0, c1, c2, c3) = (cv[0] as usize, cv[1] as usize, cv[2] as usize, cv[3] as usize);
+                    let pv = [pow43[c0], pow43[c1], pow43[c2], pow43[c3]];
+                    let mut yv = [0f32; 4];
+                    for k in 0..4 {
+                        yv[k] = pv[k] * step;
+                    }
+                    let mut dv = [0f32; 4];
+                    for k in 0..4 {
+                        dv[k] = ax[k] - yv[k];
+                    }
+                    for k in 0..4 {
+                        noise[k] = fma(dv[k], dv[k], noise[k]);
+                    }
+                    for k in 0..4 {
+                        left[k] = fma(yv[k], yv[k], left[k]);
+                    }
                     b0 += ls[(c0 << 4) | c1] as u32;
                     b1 += ls[(c2 << 4) | c3] as u32;
                 }
@@ -858,60 +1087,78 @@ impl Granule {
                     let y0 = pow43[c0] * step;
                     let y1 = pow43[c1] * step;
                     let (d0, d1) = (rem_x[0] - y0, rem_x[1] - y1);
-                    noise[0] = fma(d0, d0, noise[0]);
-                    noise[1] = fma(d1, d1, noise[1]);
-                    left[0] = fma(y0, y0, left[0]);
-                    left[1] = fma(y1, y1, left[1]);
+                    let rn = [d0 * d0, d1 * d1, 0.0, 0.0];
+                    let rl = [y0 * y0, y1 * y1, 0.0, 0.0];
+                    for k in 0..4 {
+                        noise[k] += rn[k];
+                        left[k] += rl[k];
+                    }
                     b0 += ls[(c0 << 4) | c1] as u32;
                 }
-                b0 + b1
+                (noise[0] + noise[1] + noise[2] + noise[3], left[0] + left[1] + left[2] + left[3], b0 + b1)
             }
             _ => {
                 const A: [u8; 14] = [16, 16, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 23];
                 let bits = (16 - ((max_est as u16) - 15).leading_zeros() as usize).min(13);
                 let lin = LINBITS[A[bits] as usize] as u32;
                 let ls = &len_sign[HUFF_BOOK[16] as usize];
-                let (mut b0, mut esc) = (0u32, 0u32);
+                let mut noise = [0f32; 4];
+                let mut left = [0f32; 4];
+                let mut b0 = 0u32;
+                let mut esc_v = [0u32; 4];
                 for (ax, r) in xs.zip(rs) {
-                    let c0 = (fma(r[0], inv, round) as usize) & (POWERS - 1);
-                    let c1 = (fma(r[1], inv, round) as usize) & (POWERS - 1);
-                    let c2 = (fma(r[2], inv, round) as usize) & (POWERS - 1);
-                    let c3 = (fma(r[3], inv, round) as usize) & (POWERS - 1);
-                    let y0 = pow43[c0] * step;
-                    let y1 = pow43[c1] * step;
-                    let y2 = pow43[c2] * step;
-                    let y3 = pow43[c3] * step;
-                    let (d0, d1, d2, d3) = (ax[0] - y0, ax[1] - y1, ax[2] - y2, ax[3] - y3);
-                    noise[0] = fma(d0, d0, noise[0]);
-                    noise[1] = fma(d1, d1, noise[1]);
-                    noise[2] = fma(d2, d2, noise[2]);
-                    noise[3] = fma(d3, d3, noise[3]);
-                    left[0] = fma(y0, y0, left[0]);
-                    left[1] = fma(y1, y1, left[1]);
-                    left[2] = fma(y2, y2, left[2]);
-                    left[3] = fma(y3, y3, left[3]);
-                    let (m0, m1, m2, m3) = (c0.min(15), c1.min(15), c2.min(15), c3.min(15));
-                    b0 += ls[(m0 << 4) | m1] as u32 + ls[(m2 << 4) | m3] as u32;
-                    esc += (c0 >= 15) as u32 + (c1 >= 15) as u32 + (c2 >= 15) as u32 + (c3 >= 15) as u32;
+                    let mut cv = [0u32; 4];
+                    let mut mv = [0u32; 4];
+                    for k in 0..4 {
+                        let c = (fma(r[k], inv, round) as u32) & (POWERS as u32 - 1);
+                        cv[k] = c;
+                        mv[k] = c.min(15);
+                        esc_v[k] += (c >= 15) as u32;
+                    }
+                    let pv = [
+                        pow43[cv[0] as usize],
+                        pow43[cv[1] as usize],
+                        pow43[cv[2] as usize],
+                        pow43[cv[3] as usize],
+                    ];
+                    let mut yv = [0f32; 4];
+                    for k in 0..4 {
+                        yv[k] = pv[k] * step;
+                    }
+                    let mut dv = [0f32; 4];
+                    for k in 0..4 {
+                        dv[k] = ax[k] - yv[k];
+                    }
+                    for k in 0..4 {
+                        noise[k] = fma(dv[k], dv[k], noise[k]);
+                    }
+                    for k in 0..4 {
+                        left[k] = fma(yv[k], yv[k], left[k]);
+                    }
+                    b0 += ls[((mv[0] << 4) | mv[1]) as usize & 255] as u32
+                        + ls[((mv[2] << 4) | mv[3]) as usize & 255] as u32;
                 }
+                let mut esc = esc_v[0] + esc_v[1] + esc_v[2] + esc_v[3];
                 if rem_x.len() >= 2 {
                     let c0 = (fma(rem_r[0], inv, round) as usize) & (POWERS - 1);
                     let c1 = (fma(rem_r[1], inv, round) as usize) & (POWERS - 1);
                     let y0 = pow43[c0] * step;
                     let y1 = pow43[c1] * step;
                     let (d0, d1) = (rem_x[0] - y0, rem_x[1] - y1);
-                    noise[0] = fma(d0, d0, noise[0]);
-                    noise[1] = fma(d1, d1, noise[1]);
-                    left[0] = fma(y0, y0, left[0]);
-                    left[1] = fma(y1, y1, left[1]);
+                    let rn = [d0 * d0, d1 * d1, 0.0, 0.0];
+                    let rl = [y0 * y0, y1 * y1, 0.0, 0.0];
+                    for k in 0..4 {
+                        noise[k] += rn[k];
+                        left[k] += rl[k];
+                    }
                     b0 += ls[(c0.min(15) << 4) | c1.min(15)] as u32;
                     esc += (c0 >= 15) as u32 + (c1 >= 15) as u32;
                 }
-                b0 + lin * esc
+                (noise[0] + noise[1] + noise[2] + noise[3], left[0] + left[1] + left[2] + left[3], b0 + lin * esc)
             }
         };
-        let d = self.distortion(b, noise[0] + noise[1] + noise[2] + noise[3], left[0] + left[1] + left[2] + left[3]);
-        Some((d, r_bits as f32))
+        let d = self.distortion(b, n_sum, l_sum);
+        (d, r_bits as f32)
     }
 
     #[inline(always)]
@@ -929,27 +1176,25 @@ impl Granule {
         }
     }
 
-    fn curve(&self, b: usize, floor: f32, target_price: Option<f32>, hi_price: Option<f32>) -> Curve {
+    fn curve_into(&self, b: usize, floor: f32, target_price: Option<f32>, hi_price: Option<f32>, c: &mut Curve) {
         let start = self.layout.edges[b];
         let end = self.layout.edges[b + 1];
-        let abs_x = &self.abs_x[start..end];
-        let root = &self.root[start..end];
-        let n = abs_x.len();
-        let mut peak = 0f32;
-        let mut peak_root = 0f32;
-        for (&ax, &r) in abs_x.iter().zip(root) {
-            peak = peak.max(ax);
-            peak_root = peak_root.max(r);
-        }
+        let n = end - start;
+        let peak = self.peak_x[b];
+        let peak_root = self.peak_root[b];
         let zero = if peak > 1e-12 { (math::ceil32(4.0 * fast_log2(2.0 * peak)) as i32).clamp(-200, 44) } else { -200 };
         let energy = self.energy[b];
-        let mut c = Curve { zero, best_e: i32::MIN, best_price: 0.0, first: STEPS - 1, d: [0.0; STEPS], r: [0.0; STEPS], width: n as f32 };
+        c.zero = zero;
+        c.best_e = i32::MIN;
+        c.best_price = 0.0;
+        c.first = STEPS - 1;
+        c.width = n as f32;
         c.d[STEPS - 1] = self.distortion(b, energy, 0.0);
         c.r[STEPS - 1] = n as f32 * 0.25; // empty quads, if anything follows
         if peak <= 1e-12 {
             c.best_e = zero;
             c.best_price = target_price.unwrap_or(0.0);
-            return c;
+            return;
         }
         let floor_n = floor * n as f32;
         let mut d_zero_4: Option<f32> = None;
@@ -960,21 +1205,24 @@ impl Granule {
             let w = &self.weight[b];
             let i_est = self.estimate_step(b, zero, n, energy, 0.72 * (n as f32) * p / w.power);
 
-            let mut evaluated = [false; STEPS];
-            evaluated[STEPS - 1] = true;
-            let mut eval_at = |idx: usize, c: &mut Curve, d_zero_4: &mut Option<f32>| -> Option<(f32, f32)> {
-                if evaluated[idx] {
-                    return Some((c.d[idx], c.r[idx]));
+            let mut evaluated = 1u64 << (STEPS - 1);
+            let mut eval_at = |idx: usize, c: &mut Curve, d_zero_4: &mut Option<f32>| -> (f32, f32) {
+                let idx = idx & (STEPS - 1);
+                let bit = 1u64 << idx;
+                if (evaluated & bit) != 0 {
+                    return (c.d[idx], c.r[idx]);
                 }
                 let e = zero - (STEPS - 1 - idx) as i32;
                 if e < -UNITY {
-                    return None;
+                    return (0.0, -1.0);
                 }
-                let res = self.eval_step(b, e, peak_root, d_zero_4)?;
-                c.d[idx] = res.0;
-                c.r[idx] = res.1;
-                evaluated[idx] = true;
-                Some(res)
+                let res = self.eval_step(b, e, peak_root, d_zero_4);
+                if res.1 >= 0.0 {
+                    c.d[idx] = res.0;
+                    c.r[idx] = res.1;
+                    evaluated |= bit;
+                }
+                res
             };
 
             let mut best_i = STEPS - 1;
@@ -982,37 +1230,36 @@ impl Granule {
             // Early exit for very quiet bands where empty band is already optimal.
             if c.d[STEPS - 1] < 0.75 * p * n as f32 {
                 let probe = i_est.max(STEPS - 5).min(STEPS - 2);
-                if let Some((d, r)) = eval_at(probe, &mut c, &mut d_zero_4) {
-                    if d + p * r >= best_j {
-                        c.first = probe;
-                        c.best_e = zero;
-                        c.best_price = p;
-                        if STEPS - 1 > probe + 1 {
-                            let span = (STEPS - 1 - probe) as f32;
-                            let (mut dv, r0) = (c.d[probe], c.r[probe]);
-                            let dr = (c.r[STEPS - 1] - r0) / span;
-                            let mult = fast_exp2(fast_log2((c.d[STEPS - 1] / dv.max(1e-30)).max(1e-30)) / span);
-                            let mut rv = r0;
-                            for m in probe + 1..STEPS - 1 {
-                                dv *= mult;
-                                rv += dr;
-                                c.d[m] = dv;
-                                c.r[m] = rv;
-                            }
+                let (d, r) = eval_at(probe, c, &mut d_zero_4);
+                if r >= 0.0 && d + p * r >= best_j {
+                    c.first = probe;
+                    c.best_e = zero;
+                    c.best_price = p;
+                    if STEPS - 1 > probe + 1 {
+                        let span = (STEPS - 1 - probe) as f32;
+                        let (mut dv, r0) = (c.d[probe], c.r[probe]);
+                        let dr = (c.r[STEPS - 1] - r0) / span;
+                        let mult = fast_exp2(fast_log2((c.d[STEPS - 1] / dv.max(1e-30)).max(1e-30)) / span);
+                        let mut rv = r0;
+                        for m in probe + 1..STEPS - 1 {
+                            dv *= mult;
+                            rv += dr;
+                            c.d[m] = dv;
+                            c.r[m] = rv;
                         }
-                        return c;
                     }
+                    return;
                 }
             }
             // Evaluate `i_est` (stepping up if it overflows MAX_VALUE or goes below -UNITY).
             let mut cur = i_est;
             while cur < STEPS - 1 {
-                if let Some((d, r)) = eval_at(cur, &mut c, &mut d_zero_4) {
+                let (d, r) = eval_at(cur, c, &mut d_zero_4);
+                if r >= 0.0 {
                     let j = d + p * r;
-                    if j < best_j {
-                        best_j = j;
-                        best_i = cur;
-                    }
+                    let better = j < best_j;
+                    best_j = if better { j } else { best_j };
+                    best_i = if better { cur } else { best_i };
                     break;
                 }
                 cur = (cur + 4).min(STEPS - 1);
@@ -1021,9 +1268,10 @@ impl Granule {
             let mut down = cur;
             while down >= 3 {
                 let next = down - 3;
-                let Some((d, r)) = eval_at(next, &mut c, &mut d_zero_4) else {
+                let (d, r) = eval_at(next, c, &mut d_zero_4);
+                if r < 0.0 {
                     break;
-                };
+                }
                 let j = d + p * r;
                 if j < best_j {
                     best_j = j;
@@ -1041,7 +1289,8 @@ impl Granule {
                 let mut up = cur;
                 while up + 3 < STEPS - 1 {
                     let next = up + 3;
-                    if let Some((d, r)) = eval_at(next, &mut c, &mut d_zero_4) {
+                    let (d, r) = eval_at(next, c, &mut d_zero_4);
+                    if r >= 0.0 {
                         let j = d + p * r;
                         if j < best_j {
                             best_j = j;
@@ -1053,41 +1302,42 @@ impl Granule {
                     up = next;
                 }
             }
-            // Exact stride-1 refinement in `[best_i - 2 ..= best_i + 2]` around the optimum.
+            // Exact stride-1 refinement in `[best_i - 2 ..= best_i + 2]` around the optimum (branchless best update).
             let lo_ref = best_i.saturating_sub(2);
             let hi_ref = (best_i + 2).min(STEPS - 2);
             for k in (lo_ref..=hi_ref).rev() {
-                if let Some((d, r)) = eval_at(k, &mut c, &mut d_zero_4) {
+                let (d, r) = eval_at(k, c, &mut d_zero_4);
+                if r >= 0.0 {
                     let j = d + p * r;
-                    if j < best_j {
-                        best_j = j;
-                        best_i = k;
-                    }
+                    let better = j < best_j;
+                    best_j = if better { j } else { best_j };
+                    best_i = if better { k } else { best_i };
                 }
             }
-            let first = (0..STEPS).find(|&k| evaluated[k]).unwrap_or(STEPS - 1);
+            let first = evaluated.trailing_zeros() as usize;
             let mut prev = first;
-            for k in first + 1..STEPS {
-                if evaluated[k] {
-                    if k > prev + 1 {
-                        let span = (k - prev) as f32;
-                        let (mut dv, mut rv) = (c.d[prev], c.r[prev]);
-                        let dr = (c.r[k] - rv) / span;
-                        let mult = fast_exp2(fast_log2((c.d[k] / dv.max(1e-30)).max(1e-30)) / span);
-                        for m in prev + 1..k {
-                            dv *= mult;
-                            rv += dr;
-                            c.d[m] = dv;
-                            c.r[m] = rv;
-                        }
+            let mut mask = evaluated & !(1u64 << first);
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if k > prev + 1 {
+                    let span = (k - prev) as f32;
+                    let (mut dv, mut rv) = (c.d[prev], c.r[prev]);
+                    let dr = (c.r[k] - rv) / span;
+                    let mult = fast_exp2(fast_log2((c.d[k] / dv.max(1e-30)).max(1e-30)) / span);
+                    for m in prev + 1..k {
+                        dv *= mult;
+                        rv += dr;
+                        c.d[m] = dv;
+                        c.r[m] = rv;
                     }
-                    prev = k;
                 }
+                prev = k;
             }
             c.first = first;
             c.best_e = zero - (STEPS - 1 - best_i) as i32;
             c.best_price = p;
-            return c;
+            return;
         }
 
         // CBR/ABR path: stride-4 coarse anchor above `24 * hi_price * n`, then exact stride-1 through active range.
@@ -1102,9 +1352,10 @@ impl Granule {
                     if e < -UNITY || c.d[i] < floor_n {
                         break;
                     }
-                    let Some((d, r)) = self.eval_step(b, e, peak_root, &mut d_zero_4) else {
+                    let (d, r) = self.eval_step(b, e, peak_root, &mut d_zero_4);
+                    if r < 0.0 {
                         break;
-                    };
+                    }
                     c.d[next_i] = d;
                     c.r[next_i] = r;
                     let (d_hi, r_hi) = (c.d[i], c.r[i]);
@@ -1127,17 +1378,18 @@ impl Granule {
             if e < -UNITY || c.d[i + 1] < floor_n {
                 break;
             }
-            let Some((d, r)) = self.eval_step(b, e, peak_root, &mut d_zero_4) else {
+            let (d, r) = self.eval_step(b, e, peak_root, &mut d_zero_4);
+            if r < 0.0 {
                 break;
-            };
+            }
             c.d[i] = d;
             c.r[i] = r;
             c.first = i;
         }
-        c
     }
 
     /// Distortion and bits at each price if every band could choose its step freely.
+    #[inline(never)]
     pub fn estimate(&self, prices: &[f32], out: &mut [(f32, f32)]) {
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         if let Some(ref pe) = self.prebaked_est {
@@ -1150,30 +1402,48 @@ impl Granule {
             }
         }
         let (mut silent_d, mut silent_r) = (0f32, 0f32);
+        // Each hull entry stores `(d, r, dd_from_prev, dr_from_prev)` so popping never reloads `hull[n - 2]`.
+        let mut hull = [(0f32, 0f32, 0f32, 0f32); STEPS];
         for c in &self.curves {
-            if c.first == STEPS - 1 {
+            let first = c.first.min(STEPS - 1);
+            if first == STEPS - 1 {
                 silent_d += c.d[STEPS - 1];
                 silent_r += c.r[STEPS - 1];
                 continue;
             }
-            // the lower convex hull, from the empty band on; measured steps only
-            let mut hull = [(0f32, 0f32); STEPS + 1];
-            let mut n = 0;
-            for k in (c.first..STEPS).rev() {
-                let p = (c.d[k], c.r[k]);
-                if n > 0 && p.0 >= hull[n - 1].0 {
+            // the lower convex hull, from the empty band on; measured steps only (at most STEPS vertices)
+            let mut top_d = c.d[STEPS - 1];
+            let mut top_r = c.r[STEPS - 1];
+            hull[0] = (top_d, top_r, 0.0, 0.0);
+            let mut n = 1usize;
+            let mut prev_dd = 0.0f32;
+            let mut prev_dr = 0.0f32;
+            for (&pd, &pr) in c.d[first..STEPS - 1].iter().zip(&c.r[first..STEPS - 1]).rev() {
+                if pd >= top_d {
                     continue;
                 }
-                while n > 0 && p.1 <= hull[n - 1].1 {
-                    n -= 1;
+                if pr <= top_r {
+                    loop {
+                        n -= 1;
+                        if n == 0 {
+                            break;
+                        }
+                        (top_d, top_r, prev_dd, prev_dr) = hull[(n - 1) & 63];
+                        if pr > top_r {
+                            break;
+                        }
+                    }
                 }
-                while n > 1 && {
-                    let (a, b) = (hull[n - 2], hull[n - 1]);
-                    (a.0 - b.0) * (p.1 - b.1) <= (b.0 - p.0) * (b.1 - a.1)
-                } {
+                let mut cur_dd = top_d - pd;
+                let mut cur_dr = pr - top_r;
+                while n > 1 && prev_dd * cur_dr <= cur_dd * prev_dr {
                     n -= 1;
+                    (top_d, top_r, prev_dd, prev_dr) = hull[(n - 1) & 63];
+                    cur_dd = top_d - pd;
+                    cur_dr = pr - top_r;
                 }
-                hull[n] = p;
+                hull[n & 63] = (pd, pr, cur_dd, cur_dr);
+                (top_d, top_r, prev_dd, prev_dr) = (pd, pr, cur_dd, cur_dr);
                 n += 1;
             }
             if n == 1 {
@@ -1181,18 +1451,32 @@ impl Granule {
                 silent_r += hull[0].1;
                 continue;
             }
-            let mut slopes = [0f32; STEPS];
-            for j in 0..n - 1 {
-                slopes[j] = (hull[j].0 - hull[j + 1].0) / (hull[j + 1].1 - hull[j].1);
-            }
-            let mut i = 0;
-            let last = n - 1;
+            let last = (n - 1).min(STEPS - 1);
+            let mut i = 0usize;
+            let mut cur_h = (hull[0].0, hull[0].1);
+            let mut next_e = hull[1];
+            let mut cur_dd = next_e.2;
+            let mut cur_dr = next_e.3;
             for (&price, out) in prices.iter().zip(out.iter_mut()).rev() {
-                while i < last && slopes[i] > price {
-                    i += 1;
+                if cur_dd > price * cur_dr {
+                    loop {
+                        i += 1;
+                        cur_h = (next_e.0, next_e.1);
+                        if i >= last {
+                            cur_dd = -1.0;
+                            cur_dr = 0.0;
+                            break;
+                        }
+                        next_e = hull[(i + 1) & 63];
+                        cur_dd = next_e.2;
+                        cur_dr = next_e.3;
+                        if cur_dd <= price * cur_dr {
+                            break;
+                        }
+                    }
                 }
-                out.0 += hull[i].0;
-                out.1 += hull[i].1;
+                out.0 += cur_h.0;
+                out.1 += cur_h.1;
             }
         }
         if silent_d != 0.0 || silent_r != 0.0 {
@@ -1222,48 +1506,75 @@ impl Granule {
 
     /// No values at all, which always fits.
     pub fn nothing(&self) -> Choice {
-        let distortion = self.curves.iter().map(|c| c.d[STEPS - 1]).sum::<f32>().min(1e30);
-        Choice { gain: UNITY as u8, distortion, ..Default::default() }
+        let mut c = Choice::default();
+        self.nothing_into(&mut c);
+        c
+    }
+
+    /// Writes the empty choice directly into `c` (avoids 1.25 KB by-value copy).
+    pub fn nothing_into(&self, c: &mut Choice) {
+        c.gain = UNITY as u8;
+        c.scale = 0;
+        c.preflag = false;
+        c.compress = 0;
+        c.subblock = [0; 3];
+        c.sf = [0; 39];
+        c.coding = Coding::default();
+        c.bits = 0;
+        c.distortion = self.curves.iter().map(|cv| cv.d[STEPS - 1]).sum::<f32>().min(1e30);
+        c.ix.fill(0);
     }
 
     /// Best choice at a price per bit, or at the least higher one at which it fits into a granule.
+    #[cfg_attr(not(any(test, all(feature = "apple", target_vendor = "apple"))), allow(dead_code))]
     pub fn fit(&self, price: f32, full: bool) -> Choice {
-        let (mut c, mut band_state, mut d_band) = self.fit_unpolished(price, full);
+        let mut c = Choice::default();
+        self.fit_into(price, full, &mut c);
+        c
+    }
+
+    /// Like `fit`, writing directly into `c` to avoid copying 1.25 KB `Choice` up the call stack.
+    pub fn fit_into(&self, price: f32, full: bool, c: &mut Choice) {
+        let (mut band_state, mut d_band) = self.fit_unpolished_into(price, full, c);
         if full && price < 1e8 && c.distortion.is_finite() {
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
             if self.curves.is_empty() && self.prebaked.is_some() {
-                let mut item = [(self, &mut c, price, &mut band_state, &mut d_band)];
+                let mut item = [(self, c, price, &mut band_state, &mut d_band)];
                 Granule::polish_batch_gpu(&mut item);
-                return c;
+                return;
             }
             for _ in 0..POLISH {
-                if !self.polish(&mut c, price, &mut band_state, &mut d_band) {
+                if !self.polish(c, price, &mut band_state, &mut d_band) {
                     break;
                 }
             }
         }
-        c
     }
 
     /// Like `fit`, but stops right before `polish` so callers can batch GPU polish across an entire chunk.
+    #[cfg_attr(not(all(feature = "apple", target_vendor = "apple")), allow(dead_code))]
     pub fn fit_unpolished(&self, price: f32, full: bool) -> (Choice, [(f32, f32); 39], [f32; 39]) {
+        let mut c = Choice::default();
+        let (st, db) = self.fit_unpolished_into(price, full, &mut c);
+        (c, st, db)
+    }
+
+    fn fit_unpolished_into(&self, price: f32, full: bool, c: &mut Choice) -> ([(f32, f32); 39], [f32; 39]) {
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         if let Some(ref pb) = self.prebaked {
             if pb.price == price {
                 let o = &pb.out;
-                let mut c = Choice {
-                    gain: o.gain,
-                    scale: o.scale,
-                    preflag: o.preflag != 0,
-                    compress: o.compress,
-                    subblock: [0; 3],
-                    sf: [0; 39],
-                    ix: o.ix,
-                    coding: Coding::default(),
-                    bits: 0,
-                    distortion: 0.0,
-                };
+                c.gain = o.gain;
+                c.scale = o.scale;
+                c.preflag = o.preflag != 0;
+                c.compress = o.compress;
+                c.subblock = [0; 3];
                 c.sf[..21].copy_from_slice(&o.sf);
+                c.sf[21..].fill(0);
+                c.ix = o.ix;
+                c.coding = Coding::default();
+                c.bits = 0;
+                c.distortion = 0.0;
                 let mut band_state = [(0f32, 0f32); 39];
                 let mut band_step = [0f32; 39];
                 let mut band_max = [0u16; 39];
@@ -1273,35 +1584,37 @@ impl Granule {
                     band_max[b] = o.band_max[b];
                 }
                 let mut d_band = [0f32; 39];
-                self.finish_from_quantized(&mut c, price, full, &mut band_state, &band_step, &band_max, &mut d_band);
+                self.finish_from_quantized(c, price, full, &mut band_state, &band_step, &band_max, &mut d_band);
                 if c.distortion.is_finite() {
-                    return (c, band_state, d_band);
+                    return (band_state, d_band);
                 }
             }
             if self.curves.is_empty() {
                 let mut tmp = self.clone();
                 tmp.prebaked = None;
                 tmp.measure(price * self.tables.shape.refine, Some(price), None);
-                return tmp.fit_unpolished(price, full);
+                return tmp.fit_unpolished_into(price, full, c);
             }
         }
         // small steps first; ever larger ones reach any scale of distortion
         let (mut p, mut step) = (price, 1.05);
         while p < 1e30 {
-            let (c, st, db) = self.search_unpolished(p, full);
+            let (st, db) = self.search_unpolished_into(p, full, c);
             if c.distortion.is_finite() {
-                return (c, st, db);
+                return (st, db);
             }
             p *= step;
             step *= 1.05;
         }
-        (self.nothing(), [(0f32, 0f32); 39], [0f32; 39])
+        self.nothing_into(c);
+        ([(0f32, 0f32); 39], [0f32; 39])
     }
 
     /// Best choice at a price per bit. Without `full` a draft that is a few percent worse.
     #[cfg(test)]
     pub fn search(&self, price: f32, full: bool) -> Choice {
-        let (mut c, mut st, mut db) = self.search_unpolished(price, full);
+        let mut c = Choice::default();
+        let (mut st, mut db) = self.search_unpolished_into(price, full, &mut c);
         if full && price < 1e8 && c.distortion.is_finite() {
             for _ in 0..POLISH {
                 if !self.polish(&mut c, price, &mut st, &mut db) {
@@ -1312,8 +1625,104 @@ impl Granule {
         c
     }
 
-    /// Like `search`, but stops right before `polish`.
-    fn search_unpolished(&self, price: f32, full: bool) -> (Choice, [(f32, f32); 39], [f32; 39]) {
+    #[inline(never)]
+    fn fill_long_cost<const COLS: usize, const LIM_LOW: usize, const LIM_HIGH: usize>(
+        &self,
+        price: f32,
+        top_win: i32,
+        cost: &mut [[f32; COLS]; 22],
+    ) {
+        for (b, (a, c)) in cost.iter_mut().zip(&self.curves).enumerate() {
+            let lim = if b < 11 {
+                LIM_LOW
+            } else if b < 21 {
+                LIM_HIGH
+            } else {
+                LONG_GAINS
+            };
+            let row = &mut a[..lim];
+            let slope = price * c.width * 0.1875;
+            let diff = top_win - c.zero;
+            let n_known = STEPS - c.first;
+            if diff >= 0 {
+                let ahead = (diff as usize).min(lim);
+                let known = (ahead + n_known).min(lim);
+                let empty_j = c.d[STEPS - 1] + price * c.r[STEPS - 1];
+                row[..ahead].fill(empty_j);
+                let take = known - ahead;
+                if take > 0 {
+                    let ds = &c.d[STEPS - take..STEPS];
+                    let rs = &c.r[STEPS - take..STEPS];
+                    let mut dst_ch = row[ahead..known].chunks_exact_mut(4);
+                    let d_ch = ds.rchunks_exact(4);
+                    let r_ch = rs.rchunks_exact(4);
+                    for ((dst, d), r) in (&mut dst_ch).zip(d_ch).zip(r_ch) {
+                        let d4 = [d[3], d[2], d[1], d[0]];
+                        let r4 = [r[3], r[2], r[1], r[0]];
+                        for l in 0..4 {
+                            dst[l] = d4[l] + price * r4[l];
+                        }
+                    }
+                    let rem = dst_ch.into_remainder();
+                    let rlen = rem.len();
+                    for (l, dst) in rem.iter_mut().enumerate() {
+                        let idx = rlen - 1 - l;
+                        *dst = ds[idx] + price * rs[idx];
+                    }
+                }
+                if known < lim {
+                    let mut last = row[known - 1];
+                    for dst in &mut row[known..] {
+                        last += slope;
+                        *dst = last;
+                    }
+                }
+            } else {
+                let skip = (-diff) as usize;
+                let avail = n_known.saturating_sub(skip);
+                let known = avail.min(lim);
+                if known > 0 {
+                    let hi = STEPS - skip;
+                    let ds = &c.d[hi - known..hi];
+                    let rs = &c.r[hi - known..hi];
+                    let mut dst_ch = row[..known].chunks_exact_mut(4);
+                    let d_ch = ds.rchunks_exact(4);
+                    let r_ch = rs.rchunks_exact(4);
+                    for ((dst, d), r) in (&mut dst_ch).zip(d_ch).zip(r_ch) {
+                        let d4 = [d[3], d[2], d[1], d[0]];
+                        let r4 = [r[3], r[2], r[1], r[0]];
+                        for l in 0..4 {
+                            dst[l] = d4[l] + price * r4[l];
+                        }
+                    }
+                    let rem = dst_ch.into_remainder();
+                    let rlen = rem.len();
+                    for (l, dst) in rem.iter_mut().enumerate() {
+                        let idx = rlen - 1 - l;
+                        *dst = ds[idx] + price * rs[idx];
+                    }
+                    if known < lim {
+                        let mut last = row[known - 1];
+                        for dst in &mut row[known..] {
+                            last += slope;
+                            *dst = last;
+                        }
+                    }
+                } else {
+                    let extra = skip - (n_known - 1);
+                    let mut last = (c.d[c.first] + price * c.r[c.first]) + (extra as f32) * slope;
+                    for dst in row.iter_mut() {
+                        *dst = last;
+                        last += slope;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Like `search`, but stops right before `polish` and writes directly into `out`.
+    #[inline(never)]
+    fn search_unpolished_into(&self, price: f32, full: bool, out: &mut Choice) -> ([(f32, f32); 39], [f32; 39]) {
         let top = self.curves.iter().map(|c| c.zero).max().unwrap().min(255 - UNITY);
         let new = || Pick { cost: f32::MAX, ..Default::default() };
         let mut best = [new(), new(), new(), new()];
@@ -1338,30 +1747,50 @@ impl Granule {
             for scale in 0..2u8 {
                 self.short_config(&cost, price, scale, gains, &mut best[scale as usize * 2]);
             }
-            return self.finalize_picks(&cost, top, price, full, &mut best);
+            return self.finalize_picks_into(&cost, top, price, full, &mut best, out);
         }
-        // Long blocks (~95% of granules): single-pass j = d + price * r into reversed buffer,
-        // then center a 16-gain window on the highest band optimum.
+        // Long blocks (~95% of granules): find highest band optimum without allocating a 5.6 KB `j_rev` buffer,
+        // then center a 16-gain window on it and compute `d + price * r` directly into `cost`.
         let mut top_e = -UNITY;
         let mut min_coded_e = 255 - UNITY;
-        let mut j_rev = [[0f32; STEPS]; 22];
-        let mut c_empty = [0f32; 22];
-        for (b, c) in self.curves.iter().enumerate() {
-            let empty_j = c.d[STEPS - 1] + price * c.r[STEPS - 1];
-            c_empty[b] = empty_j;
-            j_rev[b][0] = empty_j;
+        for c in &self.curves {
             let be = if c.first == STEPS - 1 {
                 c.zero
             } else {
                 let mut bk = STEPS - 1;
-                let mut bj = empty_j;
-                let jr = &mut j_rev[b];
-                for k in (c.first..STEPS - 1).rev() {
-                    let j = c.d[k] + price * c.r[k];
-                    jr[STEPS - 1 - k] = j;
+                let mut bj = c.d[STEPS - 1] + price * c.r[STEPS - 1];
+                let ds = &c.d[c.first..STEPS - 1];
+                let rs = &c.r[c.first..STEPS - 1];
+                let d_ch = ds.rchunks_exact(4);
+                let r_ch = rs.rchunks_exact(4);
+                let d_rem = d_ch.remainder();
+                let r_rem = r_ch.remainder();
+                let mut best_j = [bj; 4];
+                let mut best_k = [STEPS - 1; 4];
+                let mut k_hi = STEPS - 2;
+                for (dc, rc) in d_ch.zip(r_ch) {
+                    let d4 = [dc[3], dc[2], dc[1], dc[0]];
+                    let r4 = [rc[3], rc[2], rc[1], rc[0]];
+                    let k4 = [k_hi, k_hi - 1, k_hi - 2, k_hi - 3];
+                    for l in 0..4 {
+                        let j = d4[l] + price * r4[l];
+                        let better = j < best_j[l];
+                        best_j[l] = if better { j } else { best_j[l] };
+                        best_k[l] = if better { k4[l] } else { best_k[l] };
+                    }
+                    k_hi = k_hi.wrapping_sub(4);
+                }
+                for l in 0..4 {
+                    if best_j[l] < bj || (best_j[l] == bj && best_k[l] > bk) {
+                        bj = best_j[l];
+                        bk = best_k[l];
+                    }
+                }
+                for l in (0..d_rem.len()).rev() {
+                    let j = d_rem[l] + price * r_rem[l];
                     if j < bj {
                         bj = j;
-                        bk = k;
+                        bk = c.first + l;
                     }
                 }
                 c.zero - (STEPS - 1 - bk) as i32
@@ -1376,82 +1805,54 @@ impl Granule {
         let top_win = (top_e + 4).min(top);
         let gains = LONG_GAINS.min((top_win + UNITY + 1).max(1) as usize);
         let need_scale1 = top_win - min_coded_e > 24;
-        let cols_used = if need_scale1 { LONG_GAINS + 64 } else { LONG_GAINS + 32 };
-        let mut cost = [[0f32; LONG_GAINS + 64]; 22];
-        for (b, (a, c)) in cost.iter_mut().zip(&self.curves).enumerate() {
-            let a = &mut a[..cols_used];
-            let slope = price * c.width * 0.1875;
-            let diff = top_win - c.zero;
-            let jr = &j_rev[b];
-            let n_known = STEPS - c.first;
-            if diff >= 0 {
-                let ahead = (diff as usize).min(a.len());
-                let known = (ahead + n_known).min(a.len());
-                a[..ahead].fill(c_empty[b]);
-                let take = known - ahead;
-                if take > 0 {
-                    a[ahead..known].copy_from_slice(&jr[..take]);
-                }
-                let mut last = a[known - 1];
-                for a in &mut a[known..] {
-                    last += slope;
-                    *a = last;
-                }
-            } else {
-                let skip = (-diff) as usize;
-                let avail = n_known.saturating_sub(skip);
-                let known = avail.min(a.len());
-                if known > 0 {
-                    a[..known].copy_from_slice(&jr[skip..skip + known]);
-                    let mut last = a[known - 1];
-                    for dst in &mut a[known..] {
-                        last += slope;
-                        *dst = last;
-                    }
-                } else {
-                    let extra = skip - (n_known - 1);
-                    let mut last = jr[n_known - 1] + (extra as f32) * slope;
-                    for dst in a.iter_mut() {
-                        *dst = last;
-                        last += slope;
-                    }
-                }
-            }
-        }
-        {
-            let [plain, pre] = &mut best[0..2] else { unreachable!() };
-            self.long_config_shift::<2, 48>(&cost, price, 0, gains, [plain, pre]);
-        }
         if need_scale1 {
-            let [plain, pre] = &mut best[2..4] else { unreachable!() };
-            self.long_config_shift::<4, { LONG_GAINS + 64 }>(&cost, price, 1, gains, [plain, pre]);
+            let mut cost = [[0f32; LONG_GAINS + 64]; 22];
+            self.fill_long_cost::<{ LONG_GAINS + 64 }, 76, 56>(price, top_win, &mut cost);
+            {
+                let [plain, pre] = &mut best[0..2] else { unreachable!() };
+                self.long_config_shift::<{ LONG_GAINS + 64 }, 2, 44, 34>(&cost, price, 0, gains, [plain, pre]);
+            }
+            {
+                let [plain, pre] = &mut best[2..4] else { unreachable!() };
+                self.long_config_shift::<{ LONG_GAINS + 64 }, 4, 72, 52>(&cost, price, 1, gains, [plain, pre]);
+            }
+            self.finalize_picks_into(&cost, top_win, price, full, &mut best, out)
+        } else {
+            let mut cost = [[0f32; LONG_GAINS + 32]; 22];
+            self.fill_long_cost::<{ LONG_GAINS + 32 }, 46, 36>(price, top_win, &mut cost);
+            {
+                let [plain, pre] = &mut best[0..2] else { unreachable!() };
+                self.long_config_shift::<{ LONG_GAINS + 32 }, 2, 44, 34>(&cost, price, 0, gains, [plain, pre]);
+            }
+            self.finalize_picks_into(&cost, top_win, price, full, &mut best, out)
         }
-        self.finalize_picks(&cost, top_win, price, full, &mut best)
     }
 
-    fn finalize_picks<const COLS: usize>(
+    fn finalize_picks_into<const COLS: usize>(
         &self,
         cost: &[[f32; COLS]],
         top: i32,
         price: f32,
         full: bool,
         best: &mut [Pick; 4],
-    ) -> (Choice, [(f32, f32); 39], [f32; 39]) {
+        choice: &mut Choice,
+    ) -> ([(f32, f32); 39], [f32; 39]) {
         let mut best_idx = 0usize;
         for i in 1..4 {
             if best[i].cost < best[best_idx].cost {
                 best_idx = i;
             }
         }
-        let mut choice = Choice::default();
         let mut state = [(0f32, 0f32); 39];
         let mut d_band = [0f32; 39];
         let p = &best[best_idx];
         if p.cost < f32::MAX {
-            self.choose_into(cost, top, p, &mut choice);
-            self.finish(&mut choice, price, full, &mut state, &mut d_band);
+            self.choose_into(cost, top, p, choice);
+            self.finish(choice, price, full, &mut state, &mut d_band);
+        } else {
+            *choice = Choice::default();
         }
-        (choice, state, d_band)
+        (state, d_band)
     }
 
     /// Batched Metal GPU parallel polish for all long-block granules in a chunk (synchronous wrapper).
@@ -1656,12 +2057,13 @@ impl Granule {
         let slen = SLEN[c.compress as usize];
         let old = c.distortion + price * c.bits as f32;
         let mut t_sf = c.sf;
+        let mut saved_ix = [0u16; LINES];
         let mut changed_mask = 0u64;
-        let mut new_ix = [0u16; LINES];
-        let mut new_state = *band_state;
-        let mut new_d_band = *d_band;
-        let mut values = [0u16; 192];
-        let mut spare = [0u16; 192];
+        let mut new_state = [(0f32, 0f32); 39];
+        let mut new_d_band = [0f32; 39];
+        let mut buf_a = [0u16; 192];
+        let mut buf_b = [0u16; 192];
+        let (mut values, mut spare) = (&mut buf_a, &mut buf_b);
         let packed = &self.tables.packed;
         let cuts = self.cuts(&c.coding);
         let big = c.coding.big_values * 2;
@@ -1675,8 +2077,12 @@ impl Granule {
                 Some(c.coding.table[(start >= cuts[0]) as usize + (start >= cuts[1]) as usize])
             };
             let cur_exp = self.exponent_sf(c, &t_sf, b);
-            let now = &c.ix[start..end];
-            let mut best = d_band[b] + price * packed.bits_near(now, table) as f32;
+            let cur_bits = if band_state[b].1 > 0.0 {
+                packed.bits_near(&c.ix[start..end], table)
+            } else {
+                packed.zero_bits(len, table)
+            };
+            let mut best = d_band[b] + price * cur_bits as f32;
             let mut best_st = band_state[b];
             let mut best_db = d_band[b];
             let (mut found, sf) = (None, t_sf[b.min(38)]);
@@ -1716,13 +2122,13 @@ impl Granule {
                             }
                             continue;
                         }
-                        let (j, st, db) = self.code_band(b, e, table, price, &mut spare);
+                        let (j, st, db) = self.code_band(b, e, table, price, spare);
                         if j < best {
                             best = j;
                             best_st = st;
                             best_db = db;
                             found = Some(v as u8);
-                            values[..len].copy_from_slice(&spare[..len]);
+                            core::mem::swap(&mut values, &mut spare);
                         } else if by > 1 {
                             break;
                         }
@@ -1731,26 +2137,42 @@ impl Granule {
                 t_sf[b] = found.unwrap_or(sf);
             }
             if found.is_some() {
-                if changed_mask == 0 {
-                    new_ix.copy_from_slice(&c.ix);
-                }
-                changed_mask |= 1u64 << b;
-                new_ix[start..end].copy_from_slice(&values[..len]);
+                saved_ix[start..end].copy_from_slice(&c.ix[start..end]);
+                c.ix[start..end].copy_from_slice(&values[..len]);
                 new_state[b] = best_st;
                 new_d_band[b] = best_db;
+                changed_mask |= 1u64 << b;
             }
         }
         let cost = |c: &Choice| c.distortion + price * c.bits as f32;
         if changed_mask != 0 {
-            let mut t = Choice { sf: t_sf, ix: new_ix, ..*c };
-            let d: f32 = new_d_band[..self.layout.nbands].iter().sum();
-            t.coding = huffman::plan(&self.tables.packed, &t.ix, self.layout.long_edges);
-            t.bits = t.coding.bits + self.scalefactor_bits(&t);
-            t.distortion = if t.bits <= MAX_BITS { d } else { f32::INFINITY };
-            if cost(&t) < cost(c) {
-                *c = t;
-                *band_state = new_state;
-                *d_band = new_d_band;
+            let mut d = 0.0f32;
+            for b in 0..self.layout.nbands {
+                d += if (changed_mask & (1u64 << b)) != 0 { new_d_band[b] } else { d_band[b] };
+            }
+            let coding = huffman::plan(&self.tables.packed, &c.ix, self.layout.long_edges);
+            let bits = coding.bits + self.scalefactor_bits(c);
+            let distortion = if bits <= MAX_BITS { d } else { f32::INFINITY };
+            if distortion + price * (bits as f32) < cost(c) {
+                c.sf = t_sf;
+                c.coding = coding;
+                c.bits = bits;
+                c.distortion = distortion;
+                let mut m = changed_mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    band_state[b] = new_state[b];
+                    d_band[b] = new_d_band[b];
+                }
+            } else {
+                let mut m = changed_mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let (start, end) = (self.layout.edges[b], self.layout.edges[b + 1]);
+                    c.ix[start..end].copy_from_slice(&saved_ix[start..end]);
+                }
             }
         }
         cost(c) < old * 0.9995
@@ -1778,48 +2200,139 @@ impl Granule {
 
     /// Values of band `b` at an exponent, each rounded down where that pays off.
     /// Returns `(distortion + price * bits, (noise, left), distortion)`.
+    #[inline(never)]
     fn code_band(&self, b: usize, exponent: i32, table: Option<u8>, price: f32, out: &mut [u16; 192]) -> (f32, (f32, f32), f32) {
         let start = self.layout.edges[b];
         let end = self.layout.edges[b + 1];
         let e = (exponent + 256).max(0) as usize;
         let (step, inv) = (self.tables.step[e], self.tables.inverse[e]);
-        let out = &mut out[..end - start];
         let up = self.tables.shape.up;
+        let max_v = (self.peak_root[b] * inv + up) as u32;
+        if max_v > MAX_VALUE as u32 {
+            // the step is too small for the largest line: the format has no such value
+            return (f32::INFINITY, (0.0, 0.0), f32::INFINITY);
+        }
+        let out = &mut out[..end - start];
         let abs_x = &self.abs_x[start..end];
         let root = &self.root[start..end];
         let pow43 = &self.tables.pow43;
         let packed = &self.tables.packed;
         let (mut n0, mut n1) = (0f32, 0f32);
         let (mut l0, mut l1) = (0f32, 0f32);
-        let mut max = 0u16;
-        let mut most = 0u32;
-        for ((q, r), x) in out.chunks_exact_mut(2).zip(root.chunks_exact(2)).zip(abs_x.chunks_exact(2)) {
-            let (v0, v1) = ((r[0] * inv + up) as u32, (r[1] * inv + up) as u32);
-            most = most.max(v0).max(v1);
-            let q0 = v0.min(MAX_VALUE as u32) as u16;
-            let q1 = v1.min(MAX_VALUE as u32) as u16;
-            q[0] = q0;
-            q[1] = q1;
-            max = max.max(q0).max(q1);
-            let y0 = pow43[q0 as usize & (POWERS - 1)] * step;
-            let y1 = pow43[q1 as usize & (POWERS - 1)] * step;
-            let e0 = x[0] - y0;
-            let e1 = x[1] - y1;
-            n0 += e0 * e0;
-            n1 += e1 * e1;
-            l0 += y0 * y0;
-            l1 += y1 * y1;
-        }
-        if most > MAX_VALUE as u32 {
-            // the step is too small for the largest line: the format has no such value
-            return (f32::INFINITY, (n0 + n1, l0 + l1), f32::INFINITY);
+        let max = max_v as u16;
+        if max_v == 0 {
+            out.fill(0);
+            for x in abs_x.chunks_exact(2) {
+                n0 += x[0] * x[0];
+                n1 += x[1] * x[1];
+            }
+            let st = (n0 + n1, 0.0);
+            let dist = self.distortion(b, st.0, 0.0);
+            let bits = packed.zero_bits(out.len(), table) as f32;
+            return (dist + price * bits, st, dist);
+        } else if max_v == 1 {
+            let s2 = step * step;
+            let step_bits = step.to_bits();
+            let s2_bits = s2.to_bits();
+            let mut q4 = out.chunks_exact_mut(4);
+            let r4 = root.chunks_exact(4);
+            let x4 = abs_x.chunks_exact(4);
+            let (r_rem, x_rem) = (r4.remainder(), x4.remainder());
+            for ((q, r), x) in (&mut q4).zip(r4).zip(x4) {
+                let mut qv = [0u32; 4];
+                let mut e2 = [0f32; 4];
+                let mut l2 = [0f32; 4];
+                for k in 0..4 {
+                    let is_one = r[k] * inv + up >= 1.0;
+                    qv[k] = is_one as u32;
+                    let mask = 0u32.wrapping_sub(is_one as u32);
+                    let y = f32::from_bits(step_bits & mask);
+                    let e = x[k] - y;
+                    e2[k] = e * e;
+                    l2[k] = f32::from_bits(s2_bits & mask);
+                }
+                q[0] = qv[0] as u16;
+                q[1] = qv[1] as u16;
+                q[2] = qv[2] as u16;
+                q[3] = qv[3] as u16;
+                n0 += e2[0];
+                n1 += e2[1];
+                n0 += e2[2];
+                n1 += e2[3];
+                l0 += l2[0];
+                l1 += l2[1];
+                l0 += l2[2];
+                l1 += l2[3];
+            }
+            let q_rem = q4.into_remainder();
+            if q_rem.len() >= 2 {
+                let q0 = (r_rem[0] * inv + up) as u16;
+                let q1 = (r_rem[1] * inv + up) as u16;
+                q_rem[0] = q0;
+                q_rem[1] = q1;
+                let y0 = if q0 != 0 { step } else { 0.0 };
+                let y1 = if q1 != 0 { step } else { 0.0 };
+                let e0 = x_rem[0] - y0;
+                let e1 = x_rem[1] - y1;
+                n0 += e0 * e0;
+                n1 += e1 * e1;
+                l0 += if q0 != 0 { s2 } else { 0.0 };
+                l1 += if q1 != 0 { s2 } else { 0.0 };
+            }
+        } else {
+            let mut q4 = out.chunks_exact_mut(4);
+            let r4 = root.chunks_exact(4);
+            let x4 = abs_x.chunks_exact(4);
+            let (r_rem, x_rem) = (r4.remainder(), x4.remainder());
+            for ((q, r), x) in (&mut q4).zip(r4).zip(x4) {
+                let mut qv = [0u32; 4];
+                for k in 0..4 {
+                    qv[k] = (r[k] * inv + up) as u32;
+                }
+                q[0] = qv[0] as u16;
+                q[1] = qv[1] as u16;
+                q[2] = qv[2] as u16;
+                q[3] = qv[3] as u16;
+                let pv = [
+                    pow43[qv[0] as usize & (POWERS - 1)],
+                    pow43[qv[1] as usize & (POWERS - 1)],
+                    pow43[qv[2] as usize & (POWERS - 1)],
+                    pow43[qv[3] as usize & (POWERS - 1)],
+                ];
+                let mut e2 = [0f32; 4];
+                let mut y2 = [0f32; 4];
+                for k in 0..4 {
+                    let y = pv[k] * step;
+                    let e = x[k] - y;
+                    e2[k] = e * e;
+                    y2[k] = y * y;
+                }
+                n0 += e2[0];
+                n1 += e2[1];
+                n0 += e2[2];
+                n1 += e2[3];
+                l0 += y2[0];
+                l1 += y2[1];
+                l0 += y2[2];
+                l1 += y2[3];
+            }
+            let q_rem = q4.into_remainder();
+            if q_rem.len() >= 2 {
+                let q0 = (r_rem[0] * inv + up) as u16;
+                let q1 = (r_rem[1] * inv + up) as u16;
+                q_rem[0] = q0;
+                q_rem[1] = q1;
+                let y0 = pow43[q0 as usize & (POWERS - 1)] * step;
+                let y1 = pow43[q1 as usize & (POWERS - 1)] * step;
+                let e0 = x_rem[0] - y0;
+                let e1 = x_rem[1] - y1;
+                n0 += e0 * e0;
+                n1 += e1 * e1;
+                l0 += y0 * y0;
+                l1 += y1 * y1;
+            }
         }
         let mut state = (n0 + n1, l0 + l1);
-        let part = |i: usize, q: u16| {
-            let y = pow43[q as usize & (POWERS - 1)] * step;
-            let e = abs_x[i] - y;
-            (e * e, y * y)
-        };
         let mut slope = self.slopes(b, state);
         let mut ref_n = state.0;
         let orig_table = table;
@@ -1830,136 +2343,191 @@ impl Granule {
         };
         let mut used_fallback_bits = false;
         let mut total_bits = 0u32;
-        let mut new_max = 0u16;
+        let mut lost_max = false;
+        let track_max = !matches!(orig_table, Some(ot) if Some(ot) == chosen_table);
+        let w = &self.weight[b];
+        let s2 = step * step;
         match chosen_table {
             Some(t) if t > 0 => {
-                let ls = &packed.len_sign[HUFF_BOOK[t as usize] as usize];
-                let lin = if t >= 16 { LINBITS[t as usize] as u32 } else { 0 };
-                let zero_pair_bits = ls[0] as u32;
-                for i in (0..out.len()).step_by(2) {
-                    let (a, c) = (out[i], out[i + 1]);
-                    if a | c == 0 {
-                        total_bits += zero_pair_bits;
-                        continue;
-                    }
-                    let (a1_15, c1_15) = (a.min(15) as usize, c.min(15) as usize);
-                    let (ae1, ce1) = ((a > 14) as u32, (c > 14) as u32);
-                    let bits11 = ls[(a1_15 << 4) | c1_15] as u32 + lin * (ae1 + ce1);
-                    if a > 15 && c > 15 {
-                        total_bits += bits11;
-                        new_max = new_max.max(a).max(c);
-                        continue;
-                    }
-                    let (best_p, best_q, best_bits, best_pa, best_pc, pa1, pc1) = if a > 0 && c > 0 {
-                        let (a0, c0) = (a - 1, c - 1);
-                        let (a0_15, c0_15) = (a0.min(15) as usize, c0.min(15) as usize);
-                        let (ae0, ce0) = ((a0 > 14) as u32, (c0 > 14) as u32);
-                        let bits00 = ls[(a0_15 << 4) | c0_15] as u32 + lin * (ae0 + ce0);
-                        let bits01 = ls[(a0_15 << 4) | c1_15] as u32 + lin * (ae0 + ce1);
-                        let bits10 = ls[(a1_15 << 4) | c0_15] as u32 + lin * (ae1 + ce0);
-                        if bits00 >= bits11 && bits01 >= bits11 && bits10 >= bits11 {
-                            total_bits += bits11;
-                            new_max = new_max.max(a).max(c);
+                let book = HUFF_BOOK[t as usize] as usize;
+                let ls = &packed.len_sign[book];
+                let ls0 = ls[0] as u32;
+                if max_v == 1 {
+                    let ls01 = ls[1] as u32;
+                    let ls10 = ls[16] as u32;
+                    let ls11 = ls[17] as u32;
+                    let ls_tab = [ls0, ls01, ls10, ls11];
+                    let p_tab = [price * ls0 as f32, price * ls01 as f32, price * ls10 as f32, price * ls11 as f32];
+                    let p00 = p_tab[0];
+                    for (pair, ax) in out.chunks_exact_mut(2).zip(abs_x.chunks_exact(2)) {
+                        let (a, c) = (pair[0], pair[1]);
+                        if (a | c) == 0 {
+                            total_bits += ls0;
                             continue;
                         }
-                        let pa1 = part(i, a);
-                        let pc1 = part(i + 1, c);
-                        let ca1 = pa1.0 * slope.0 - pa1.1 * slope.1;
-                        let cc1 = pc1.0 * slope.0 - pc1.1 * slope.1;
-                        let pa0 = part(i, a0);
-                        let pc0 = part(i + 1, c0);
-                        let ca0 = pa0.0 * slope.0 - pa0.1 * slope.1;
-                        let cc0 = pc0.0 * slope.0 - pc0.1 * slope.1;
-                        let j00 = ca0 + cc0 + price * bits00 as f32;
-                        let j01 = ca0 + cc1 + price * bits01 as f32;
-                        let j10 = ca1 + cc0 + price * bits10 as f32;
-                        let j11 = ca1 + cc1 + price * bits11 as f32;
+                        let (au, cu) = (a as usize, c as usize);
+                        let idx11 = (au << 1) | cu;
+                        let b11 = ls_tab[idx11];
+                        let b01 = ls_tab[cu];
+                        let b10 = ls_tab[au << 1];
+                        if ls0 >= b11 && b01 >= b11 && b10 >= b11 {
+                            total_bits += b11;
+                            continue;
+                        }
+                        let (ax0, ax1) = (ax[0], ax[1]);
+                        let (e0, e1) = (ax0 - step, ax1 - step);
+                        let (pa1, pc1) = ((e0 * e0, s2), (e1 * e1, s2));
+                        let (pa0, pc0) = ((ax0 * ax0, 0.0), (ax1 * ax1, 0.0));
+                        let am = 0u32.wrapping_sub(a as u32);
+                        let cm = 0u32.wrapping_sub(c as u32);
+                        let ca1 = f32::from_bits((pa1.0 * slope.0 - pa1.1 * slope.1).to_bits() & am);
+                        let ca0 = f32::from_bits((pa0.0 * slope.0).to_bits() & am);
+                        let cc1 = f32::from_bits((pc1.0 * slope.0 - pc1.1 * slope.1).to_bits() & cm);
+                        let cc0 = f32::from_bits((pc0.0 * slope.0).to_bits() & cm);
+                        let j00 = ca0 + cc0 + p00;
+                        let j01 = ca0 + cc1 + p_tab[cu];
+                        let j10 = ca1 + cc0 + p_tab[au << 1];
+                        let j11 = ca1 + cc1 + p_tab[idx11];
                         let mut bj = j00;
-                        let mut res = (a0, c0, bits00, pa0, pc0, pa1, pc1);
-                        if j01 < bj { bj = j01; res = (a0, c, bits01, pa0, pc1, pa1, pc1); }
-                        if j10 < bj { bj = j10; res = (a, c0, bits10, pa1, pc0, pa1, pc1); }
-                        if j11 < bj { res = (a, c, bits11, pa1, pc1, pa1, pc1); }
-                        res
-                    } else if a > 0 {
-                        let a0 = a - 1;
-                        let bits0 = ls[(a0.min(15) as usize) << 4] as u32 + lin * (a0 > 14) as u32;
-                        if bits0 >= bits11 {
-                            total_bits += bits11;
-                            new_max = new_max.max(a);
+                        let mut win = 0u32;
+                        let c01 = j01 < bj;
+                        bj = if c01 { j01 } else { bj };
+                        win = if c01 { 1 } else { win };
+                        let c10 = j10 < bj;
+                        bj = if c10 { j10 } else { bj };
+                        win = if c10 { 2 } else { win };
+                        if j11 < bj {
+                            win = 3;
+                        }
+                        let best_p = if (win & 2) != 0 { a } else { 0 };
+                        let best_q = if (win & 1) != 0 { c } else { 0 };
+                        if best_p == a && best_q == c {
+                            total_bits += b11;
                             continue;
                         }
-                        let pa1 = part(i, a);
-                        let pa0 = part(i, a0);
-                        let pc1 = (0.0, 0.0);
-                        let ca1 = pa1.0 * slope.0 - pa1.1 * slope.1;
-                        let ca0 = pa0.0 * slope.0 - pa0.1 * slope.1;
-                        if ca1 + price * (bits11 as f32) < ca0 + price * (bits0 as f32) {
-                            (a, 0, bits11, pa1, pc1, pa1, pc1)
-                        } else {
-                            (a0, 0, bits0, pa0, pc1, pa1, pc1)
-                        }
-                    } else {
-                        let c0 = c - 1;
-                        let bits0 = ls[c0.min(15) as usize] as u32 + lin * (c0 > 14) as u32;
-                        if bits0 >= bits11 {
-                            total_bits += bits11;
-                            new_max = new_max.max(c);
-                            continue;
-                        }
-                        let pc1 = part(i + 1, c);
-                        let pc0 = part(i + 1, c0);
-                        let pa1 = (0.0, 0.0);
-                        let cc1 = pc1.0 * slope.0 - pc1.1 * slope.1;
-                        let cc0 = pc0.0 * slope.0 - pc0.1 * slope.1;
-                        if cc1 + price * (bits11 as f32) < cc0 + price * (bits0 as f32) {
-                            (0, c, bits11, pa1, pc1, pa1, pc1)
-                        } else {
-                            (0, c0, bits0, pa1, pc0, pa1, pc1)
-                        }
-                    };
-                    total_bits += best_bits;
-                    new_max = new_max.max(best_p).max(best_q);
-                    if (best_p, best_q) != (a, c) {
-                        state = ((state.0 + best_pa.0 - pa1.0).max(0.0), state.1 + best_pa.1 - pa1.1);
-                        state = ((state.0 + best_pc.0 - pc1.0).max(0.0), state.1 + best_pc.1 - pc1.1);
-                        let w = &self.weight[b];
+                        let best_bits = match win {
+                            0 => ls0,
+                            1 => b01,
+                            _ => b10,
+                        };
+                        total_bits += best_bits;
+                        lost_max = true;
+                        let (bpa, pa1_u) = if a != 0 { (if best_p != a { pa0 } else { pa1 }, pa1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                        let (bpc, pc1_u) = if c != 0 { (if best_q != c { pc0 } else { pc1 }, pc1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                        state = ((state.0 + bpa.0 - pa1_u.0).max(0.0), state.1 + bpa.1 - pa1_u.1);
+                        state = ((state.0 + bpc.0 - pc1_u.0).max(0.0), state.1 + bpc.1 - pc1_u.1);
                         let lost = (1.0 - state.1 * w.energy).max(0.0);
                         slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
                         if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
                             slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
                             ref_n = state.0;
                         }
-                        (out[i], out[i + 1]) = (best_p, best_q);
+                        (pair[0], pair[1]) = (best_p, best_q);
+                    }
+                } else {
+                    let lin = if t >= 16 { LINBITS[t as usize] as u32 } else { 0 };
+                    let small_band = max_v < 15;
+                    for (pair, ax) in out.chunks_exact_mut(2).zip(abs_x.chunks_exact(2)) {
+                        let (a, c) = (pair[0], pair[1]);
+                        if (a | c) == 0 {
+                            total_bits += ls0;
+                            continue;
+                        }
+                        let a0 = a.saturating_sub(1);
+                        let c0 = c.saturating_sub(1);
+                        let (b11, b00, b01, b10) = if small_band {
+                            let (au, cu, a0u, c0u) = (a as usize, c as usize, a0 as usize, c0 as usize);
+                            let b11 = ls[((au << 4) | cu) & 255] as u32;
+                            let b00 = ls[((a0u << 4) | c0u) & 255] as u32;
+                            let b01 = ls[((a0u << 4) | cu) & 255] as u32;
+                            let b10 = ls[((au << 4) | c0u) & 255] as u32;
+                            if b00 >= b11 && b01 >= b11 && b10 >= b11 {
+                                total_bits += b11;
+                                continue;
+                            }
+                            (b11, b00, b01, b10)
+                        } else {
+                            if a > 15 && c > 15 {
+                                total_bits += ls[255] as u32 + 2 * lin;
+                                continue;
+                            }
+                            let (a1_15, c1_15) = (a.min(15) as usize, c.min(15) as usize);
+                            let (ae1, ce1) = ((a > 14) as u32, (c > 14) as u32);
+                            let b11 = ls[(a1_15 << 4) | c1_15] as u32 + lin * (ae1 + ce1);
+                            let (a0_15, c0_15) = (a0.min(15) as usize, c0.min(15) as usize);
+                            let (ae0, ce0) = ((a0 > 14) as u32, (c0 > 14) as u32);
+                            let b00 = ls[(a0_15 << 4) | c0_15] as u32 + lin * (ae0 + ce0);
+                            let b01 = ls[(a0_15 << 4) | c1_15] as u32 + lin * (ae0 + ce1);
+                            let b10 = ls[(a1_15 << 4) | c0_15] as u32 + lin * (ae1 + ce0);
+                            if b00 >= b11 && b01 >= b11 && b10 >= b11 {
+                                total_bits += b11;
+                                continue;
+                            }
+                            (b11, b00, b01, b10)
+                        };
+                        let (win, e2, y2) =
+                            eval_trim_pair(pow43, ax[0], ax[1], a, c, a0, c0, b00, b01, b10, b11, step, slope, price);
+                        let best_p = if (win & 2) != 0 { a } else { a0 };
+                        let best_q = if (win & 1) != 0 { c } else { c0 };
+                        if best_p == a && best_q == c {
+                            total_bits += b11;
+                            continue;
+                        }
+                        let (pa1, pc1, pa0, pc0) = ((e2[0], y2[0]), (e2[1], y2[1]), (e2[2], y2[2]), (e2[3], y2[3]));
+                        let best_bits = match win {
+                            0 => b00,
+                            1 => b01,
+                            _ => b10,
+                        };
+                        total_bits += best_bits;
+                        if (a == max && best_p < a) || (c == max && best_q < c) {
+                            lost_max = true;
+                        }
+                        let (bpa, pa1_u) = if a > 0 { (if best_p != a { pa0 } else { pa1 }, pa1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                        let (bpc, pc1_u) = if c > 0 { (if best_q != c { pc0 } else { pc1 }, pc1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                        state = ((state.0 + bpa.0 - pa1_u.0).max(0.0), state.1 + bpa.1 - pa1_u.1);
+                        state = ((state.0 + bpc.0 - pc1_u.0).max(0.0), state.1 + bpc.1 - pc1_u.1);
+                        let lost = (1.0 - state.1 * w.energy).max(0.0);
+                        slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
+                        if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
+                            slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
+                            ref_n = state.0;
+                        }
+                        (pair[0], pair[1]) = (best_p, best_q);
                     }
                 }
                 // If original `table` couldn't code `max` (or `table` was None and `max > 1`), `bits_near` after trimming
-                // might pick a smaller table if `new_max < max`. Only re-check `bits_near` in that rare case!
-                if new_max < max && !matches!(orig_table, Some(ot) if ot == t) {
+                // might pick a smaller table if the band's max dropped below `max`. Only check in that rare case!
+                if track_max && lost_max && out.iter().copied().max().unwrap_or(0) < max {
                     used_fallback_bits = true;
                 }
             }
             None => {
                 let len = &QUAD_LEN[0];
-                for at in (0..out.len()).step_by(4) {
-                    let hi = (at + 4).min(out.len());
-                    let mut v = (at..hi).fold(0usize, |v, i| v | (out[i] as usize) << (3 - (i - at)));
+                let s2 = step * step;
+                let mut q_ch = out.chunks_exact_mut(4);
+                let ax_ch = abs_x.chunks_exact(4);
+                let ax_rem = ax_ch.remainder();
+                for (q, ax_q) in (&mut q_ch).zip(ax_ch) {
+                    let mut v = ((q[0] << 3) | (q[1] << 2) | (q[2] << 1) | q[3]) as usize & 15;
                     if v == 0 {
                         total_bits += len[0] as u32;
                         continue;
                     }
-                    for (off, q) in out[at..hi].iter_mut().enumerate() {
-                        if *q == 0 {
+                    for off in 0..4 {
+                        let bit = 8usize >> off;
+                        if (v & bit) == 0 {
                             continue;
                         }
-                        let k = at + off;
-                        let without = v & !(8 >> off);
-                        let saved = len[v] as f32 + 1.0 - len[without] as f32;
-                        let (zero, one) = (part(k, 0), part(k, 1));
-                        if (zero.0 - one.0) * slope.0 + one.1 * slope.1 < price * saved {
-                            *q = 0;
+                        let without = v & !bit;
+                        let saved = len[v & 15] as f32 + 1.0 - len[without & 15] as f32;
+                        let ax = ax_q[off];
+                        let e1 = ax - step;
+                        let (z0, o0) = (ax * ax, e1 * e1);
+                        if (z0 - o0) * slope.0 + s2 * slope.1 < price * saved {
+                            q[off] = 0;
                             v = without;
-                            state = ((state.0 + zero.0 - one.0).max(0.0), state.1 - one.1);
-                            let w = &self.weight[b];
+                            state = ((state.0 + z0 - o0).max(0.0), state.1 - s2);
                             let lost = (1.0 - state.1 * w.energy).max(0.0);
                             slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
                             if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
@@ -1968,8 +2536,43 @@ impl Granule {
                             }
                         }
                     }
-                    let qv = (at..hi).fold(0usize, |acc, i| (acc << 1) | out[i] as usize);
-                    total_bits += len[qv] as u32 + qv.count_ones();
+                    total_bits += QUAD_BITS[0][v & 15] as u32;
+                }
+                let q_rem = q_ch.into_remainder();
+                if !q_rem.is_empty() {
+                    let rlen = q_rem.len();
+                    let mut v = 0usize;
+                    for (off, &qv) in q_rem.iter().enumerate() {
+                        v |= (qv as usize) << (3 - off);
+                    }
+                    if v == 0 {
+                        total_bits += len[0] as u32;
+                    } else {
+                        for off in 0..rlen {
+                            let bit = 8usize >> off;
+                            if (v & bit) == 0 {
+                                continue;
+                            }
+                            let without = v & !bit;
+                            let saved = len[v & 15] as f32 + 1.0 - len[without & 15] as f32;
+                            let ax = ax_rem[off];
+                            let e1 = ax - step;
+                            let (z0, o0) = (ax * ax, e1 * e1);
+                            if (z0 - o0) * slope.0 + s2 * slope.1 < price * saved {
+                                q_rem[off] = 0;
+                                v = without;
+                                state = ((state.0 + z0 - o0).max(0.0), state.1 - s2);
+                                let lost = (1.0 - state.1 * w.energy).max(0.0);
+                                slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
+                                if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
+                                    slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
+                                    ref_n = state.0;
+                                }
+                            }
+                        }
+                        let qv = (v >> (4 - rlen)) & 15;
+                        total_bits += QUAD_BITS[0][qv] as u32;
+                    }
                 }
             }
             _ => {}
@@ -1991,9 +2594,9 @@ impl Granule {
         m.1
     }
 
-    fn long_config_shift<const SHIFT: usize, const M: usize>(
+    fn long_config_shift<const COLS: usize, const SHIFT: usize, const M_LOW: usize, const M_HIGH: usize>(
         &self,
-        cost: &[[f32; LONG_GAINS + 64]; 22],
+        cost: &[[f32; COLS]; 22],
         price: f32,
         scale: u8,
         gains: usize,
@@ -2003,7 +2606,7 @@ impl Granule {
         let mut low = [[0f32; LONG_GAINS]; 5];
         low.iter_mut().for_each(|s| s.copy_from_slice(&cost[21][..LONG_GAINS]));
         for row in cost.iter().take(11) {
-            least_n_shift::<LONG_GAINS, M, SHIFT>(row, &mut low, 4);
+            least_n_shift::<LONG_GAINS, M_LOW, SHIFT, 4>(row, &mut low);
         }
         for (n, sum) in low.iter_mut().enumerate() {
             let bits = price * (n * 11) as f32;
@@ -2016,7 +2619,7 @@ impl Granule {
         let [h0, h1] = &mut high;
         for b in 11..21 {
             let pre_off = PRETAB[b] as usize * SHIFT;
-            least_dual_n_shift::<LONG_GAINS, M, SHIFT>(&cost[b], pre_off, h0, h1);
+            least_dual_n_shift::<LONG_GAINS, M_HIGH, SHIFT>(&cost[b], pre_off, h0, h1);
         }
         for pre in 0..2 {
             for (n, sum) in high[pre].iter_mut().enumerate() {
@@ -2025,9 +2628,31 @@ impl Granule {
                     *s += bits;
                 }
             }
-            for (k, s) in SLEN.iter().enumerate() {
-                if let Some((c, at)) = below_sum(&low[s[0] as usize][..gains], &high[pre][s[1] as usize][..gains], best[pre].cost) {
-                    *best[pre] = Pick { cost: c, at, scale, pre: pre == 1, compress: k, sub: [0; 3] };
+            if gains == LONG_GAINS {
+                let mut best_c = best[pre].cost;
+                let mut best_k = usize::MAX;
+                for (k, s) in SLEN.iter().enumerate() {
+                    let c = min_sum_16(&low[s[0] as usize], &high[pre][s[1] as usize]);
+                    let better = c < best_c;
+                    best_c = if better { c } else { best_c };
+                    best_k = if better { k } else { best_k };
+                }
+                if best_k != usize::MAX {
+                    let s = SLEN[best_k];
+                    let a = &low[s[0] as usize];
+                    let b = &high[pre][s[1] as usize];
+                    let mut eq = 0u32;
+                    for i in 0..16 {
+                        eq |= (((a[i] + b[i]) == best_c) as u32) << i;
+                    }
+                    let at = eq.trailing_zeros() as usize;
+                    *best[pre] = Pick { cost: best_c, at, scale, pre: pre == 1, compress: best_k, sub: [0; 3] };
+                }
+            } else {
+                for (k, s) in SLEN.iter().enumerate() {
+                    if let Some((c, at)) = below_sum(&low[s[0] as usize][..gains], &high[pre][s[1] as usize][..gains], best[pre].cost) {
+                        *best[pre] = Pick { cost: c, at, scale, pre: pre == 1, compress: k, sub: [0; 3] };
+                    }
                 }
             }
         }
@@ -2045,22 +2670,53 @@ impl Granule {
         for (k, s) in SLEN.iter().enumerate() {
             let (a, b) = (s[0] as usize, s[1] as usize);
             let mut total = [price * (18 * (a + b)) as f32; GAINS];
-            let mut sub = [[0u8; GAINS]; 3];
             for w in 0..3 {
-                let one: [f32; GAINS] = core::array::from_fn(|i| sum[w][0][a][i] + sum[w][1][b][i] + cost[36 + w][i]);
-                let mut m = one;
-                for g in 1..8 {
-                    for i in 0..GAINS - 8 * g {
-                        if one[i + 8 * g] < m[i] {
-                            m[i] = one[i + 8 * g];
-                            sub[w][i] = g as u8;
+                let sa = &sum[w][0][a];
+                let sb = &sum[w][1][b];
+                let sc = &cost[36 + w];
+                let mut m = [0f32; GAINS];
+                for i in 0..GAINS {
+                    m[i] = sa[i] + sb[i] + sc[i];
+                }
+                // 3 doubling passes (by = 8, 16, 32) compute min_{g in 0..8, i+8g < GAINS} one[i + 8*g] in pure NEON.
+                for i in 0..GAINS - 8 {
+                    let v = m[i + 8];
+                    m[i] = if v < m[i] { v } else { m[i] };
+                }
+                for i in 0..GAINS - 16 {
+                    let v = m[i + 16];
+                    m[i] = if v < m[i] { v } else { m[i] };
+                }
+                for i in 0..GAINS - 32 {
+                    let v = m[i + 32];
+                    m[i] = if v < m[i] { v } else { m[i] };
+                }
+                for i in 0..GAINS {
+                    total[i] += m[i];
+                }
+            }
+            if let Some((c, at)) = below(&total[..gains], best.cost) {
+                let mut sub = [0u8; 3];
+                for w in 0..3 {
+                    let sa = &sum[w][0][a];
+                    let sb = &sum[w][1][b];
+                    let sc = &cost[36 + w];
+                    let mut bm = sa[at] + sb[at] + sc[at];
+                    let mut bg = 0u8;
+                    for g in 1..8usize {
+                        let j = at + 8 * g;
+                        if j >= GAINS {
+                            break;
+                        }
+                        let v = sa[j] + sb[j] + sc[j];
+                        if v < bm {
+                            bm = v;
+                            bg = g as u8;
                         }
                     }
+                    sub[w] = bg;
                 }
-                total.iter_mut().zip(&m).for_each(|(t, m)| *t += m);
-            }
-            if let Some((cost, at)) = below(&total[..gains], best.cost) {
-                *best = Pick { cost, at, scale, pre: false, compress: k, sub: [0, 1, 2].map(|w| sub[w][at]) };
+                *best = Pick { cost: c, at, scale, pre: false, compress: k, sub };
             }
         }
     }
@@ -2132,30 +2788,168 @@ impl Granule {
             let inv = self.tables.inverse[e];
             let step = self.tables.step[e];
             band_step[b] = step;
+            let max_est = (self.peak_root[b] * inv + up) as u32;
+            most = most.max(max_est);
+            band_max[b] = max_est.min(MAX_VALUE as u32) as u16;
             let (mut n0, mut n1) = (0f32, 0f32);
             let (mut l0, mut l1) = (0f32, 0f32);
-            let mut bmax = 0u16;
             let ix_slice = &mut c.ix[start..end];
             let r_slice = &self.root[start..end];
             let ax_slice = &self.abs_x[start..end];
-            for ((q, r), ax) in ix_slice.chunks_exact_mut(2).zip(r_slice.chunks_exact(2)).zip(ax_slice.chunks_exact(2)) {
-                let (v0, v1) = ((r[0] * inv + up) as u32, (r[1] * inv + up) as u32);
-                most = most.max(v0).max(v1);
-                let q0 = v0.min(MAX_VALUE as u32) as u16;
-                let q1 = v1.min(MAX_VALUE as u32) as u16;
-                q[0] = q0;
-                q[1] = q1;
-                bmax = bmax.max(q0).max(q1);
-                let y0 = pow43[q0 as usize & (POWERS - 1)] * step;
-                let y1 = pow43[q1 as usize & (POWERS - 1)] * step;
-                let e0 = ax[0] - y0;
-                let e1 = ax[1] - y1;
-                n0 += e0 * e0;
-                n1 += e1 * e1;
-                l0 += y0 * y0;
-                l1 += y1 * y1;
+            if max_est == 1 {
+                let s2 = step * step;
+                let step_bits = step.to_bits();
+                let s2_bits = s2.to_bits();
+                let mut q_ch = ix_slice.chunks_exact_mut(4);
+                let r_ch = r_slice.chunks_exact(4);
+                let ax_ch = ax_slice.chunks_exact(4);
+                let (r_rem, ax_rem) = (r_ch.remainder(), ax_ch.remainder());
+                for ((q, r), ax) in (&mut q_ch).zip(r_ch).zip(ax_ch) {
+                    let mut qv = [0u32; 4];
+                    let mut e2 = [0f32; 4];
+                    let mut y2 = [0f32; 4];
+                    for k in 0..4 {
+                        let is_one = r[k] * inv + up >= 1.0;
+                        qv[k] = is_one as u32;
+                        let mask = 0u32.wrapping_sub(is_one as u32);
+                        let y = f32::from_bits(step_bits & mask);
+                        let e = ax[k] - y;
+                        e2[k] = e * e;
+                        y2[k] = f32::from_bits(s2_bits & mask);
+                    }
+                    q[0] = qv[0] as u16;
+                    q[1] = qv[1] as u16;
+                    q[2] = qv[2] as u16;
+                    q[3] = qv[3] as u16;
+                    n0 += e2[0];
+                    n1 += e2[1];
+                    n0 += e2[2];
+                    n1 += e2[3];
+                    l0 += y2[0];
+                    l1 += y2[1];
+                    l0 += y2[2];
+                    l1 += y2[3];
+                }
+                let q_rem = q_ch.into_remainder();
+                if q_rem.len() >= 2 {
+                    let (q0, q1) = ((r_rem[0] * inv + up) as u16, (r_rem[1] * inv + up) as u16);
+                    q_rem[0] = q0;
+                    q_rem[1] = q1;
+                    let (y0, y1) = (if q0 != 0 { step } else { 0.0 }, if q1 != 0 { step } else { 0.0 });
+                    let (e0, e1) = (ax_rem[0] - y0, ax_rem[1] - y1);
+                    n0 += e0 * e0;
+                    n1 += e1 * e1;
+                    l0 += if q0 != 0 { s2 } else { 0.0 };
+                    l1 += if q1 != 0 { s2 } else { 0.0 };
+                }
+            } else if max_est <= MAX_VALUE as u32 {
+                let mut q_ch = ix_slice.chunks_exact_mut(4);
+                let r_ch = r_slice.chunks_exact(4);
+                let ax_ch = ax_slice.chunks_exact(4);
+                let (r_rem, ax_rem) = (r_ch.remainder(), ax_ch.remainder());
+                for ((q, r), ax) in (&mut q_ch).zip(r_ch).zip(ax_ch) {
+                    let mut vv = [0u32; 4];
+                    for k in 0..4 {
+                        vv[k] = (r[k] * inv + up) as u32;
+                    }
+                    let (q0, q1, q2, q3) = (vv[0] as u16, vv[1] as u16, vv[2] as u16, vv[3] as u16);
+                    q[0] = q0;
+                    q[1] = q1;
+                    q[2] = q2;
+                    q[3] = q3;
+                    let pv = [
+                        pow43[q0 as usize & (POWERS - 1)],
+                        pow43[q1 as usize & (POWERS - 1)],
+                        pow43[q2 as usize & (POWERS - 1)],
+                        pow43[q3 as usize & (POWERS - 1)],
+                    ];
+                    let mut e2 = [0f32; 4];
+                    let mut y2 = [0f32; 4];
+                    for k in 0..4 {
+                        let y = pv[k] * step;
+                        let e = ax[k] - y;
+                        e2[k] = e * e;
+                        y2[k] = y * y;
+                    }
+                    n0 += e2[0];
+                    n1 += e2[1];
+                    n0 += e2[2];
+                    n1 += e2[3];
+                    l0 += y2[0];
+                    l1 += y2[1];
+                    l0 += y2[2];
+                    l1 += y2[3];
+                }
+                let q_rem = q_ch.into_remainder();
+                if q_rem.len() >= 2 {
+                    let (q0, q1) = ((r_rem[0] * inv + up) as u16, (r_rem[1] * inv + up) as u16);
+                    q_rem[0] = q0;
+                    q_rem[1] = q1;
+                    let y0 = pow43[q0 as usize & (POWERS - 1)] * step;
+                    let y1 = pow43[q1 as usize & (POWERS - 1)] * step;
+                    let (e0, e1) = (ax_rem[0] - y0, ax_rem[1] - y1);
+                    n0 += e0 * e0;
+                    n1 += e1 * e1;
+                    l0 += y0 * y0;
+                    l1 += y1 * y1;
+                }
+            } else {
+                let mut q_ch = ix_slice.chunks_exact_mut(4);
+                let r_ch = r_slice.chunks_exact(4);
+                let ax_ch = ax_slice.chunks_exact(4);
+                let (r_rem, ax_rem) = (r_ch.remainder(), ax_ch.remainder());
+                for ((q, r), ax) in (&mut q_ch).zip(r_ch).zip(ax_ch) {
+                    let mut vv = [0u32; 4];
+                    for k in 0..4 {
+                        vv[k] = (r[k] * inv + up) as u32;
+                    }
+                    let q0 = vv[0].min(MAX_VALUE as u32) as u16;
+                    let q1 = vv[1].min(MAX_VALUE as u32) as u16;
+                    let q2 = vv[2].min(MAX_VALUE as u32) as u16;
+                    let q3 = vv[3].min(MAX_VALUE as u32) as u16;
+                    q[0] = q0;
+                    q[1] = q1;
+                    q[2] = q2;
+                    q[3] = q3;
+                    let pv = [
+                        pow43[q0 as usize & (POWERS - 1)],
+                        pow43[q1 as usize & (POWERS - 1)],
+                        pow43[q2 as usize & (POWERS - 1)],
+                        pow43[q3 as usize & (POWERS - 1)],
+                    ];
+                    let mut e2 = [0f32; 4];
+                    let mut y2 = [0f32; 4];
+                    for k in 0..4 {
+                        let y = pv[k] * step;
+                        let e = ax[k] - y;
+                        e2[k] = e * e;
+                        y2[k] = y * y;
+                    }
+                    n0 += e2[0];
+                    n1 += e2[1];
+                    n0 += e2[2];
+                    n1 += e2[3];
+                    l0 += y2[0];
+                    l1 += y2[1];
+                    l0 += y2[2];
+                    l1 += y2[3];
+                }
+                let q_rem = q_ch.into_remainder();
+                if q_rem.len() >= 2 {
+                    let (v0, v1) = ((r_rem[0] * inv + up) as u32, (r_rem[1] * inv + up) as u32);
+                    let q0 = v0.min(MAX_VALUE as u32) as u16;
+                    let q1 = v1.min(MAX_VALUE as u32) as u16;
+                    q_rem[0] = q0;
+                    q_rem[1] = q1;
+                    let y0 = pow43[q0 as usize & (POWERS - 1)] * step;
+                    let y1 = pow43[q1 as usize & (POWERS - 1)] * step;
+                    let (e0, e1) = (ax_rem[0] - y0, ax_rem[1] - y1);
+                    n0 += e0 * e0;
+                    n1 += e1 * e1;
+                    l0 += y0 * y0;
+                    l1 += y1 * y1;
+                }
             }
-            band_max[b] = bmax;
             band_state[b] = (n0 + n1, l0 + l1);
         }
         self.finish_from_quantized(c, price, full, band_state, &band_step, &band_max, d_band);
@@ -2184,8 +2978,13 @@ impl Granule {
         let (band_step, band_max) = (&steps, &maxima);
         let mut plan = huffman::plan(&self.tables.packed, &c.ix, self.layout.long_edges);
         let mut d = 0.0f32;
+        let has_curves = self.curves.len() == nbands;
         for (b, &(n, left)) in band_state[..nbands].iter().enumerate() {
-            let db = self.distortion(b, n, left);
+            let db = if left == 0.0 && has_curves && n == self.energy[b] {
+                self.curves[b].d[STEPS - 1]
+            } else {
+                self.distortion(b, n, left)
+            };
             d_band[b] = db;
             d += db;
         }
@@ -2267,20 +3066,27 @@ impl Granule {
             }
             let mut order = [0u64; 192];
             let mut count = 0;
+            let mut largest = 0f32;
             for i in lo..hi {
                 let x = self.abs_x[i];
                 if c.ix[i] == 0 && x >= least {
                     order[count] = ((!x.to_bits()) as u64) << 16 | i as u64;
                     count += 1;
+                    largest = largest.max(x);
                 }
             }
             if count == 0 {
                 continue;
             }
-            let order = &mut order[..count];
-            order.sort_unstable();
             let was = d_band[b];
             let mut d = was;
+            // If even the largest line is not worth 1 bit (note: in quad table 0 adding a 1 costs at least 1 bit), skip sorting.
+            let best_d = self.distortion(b, (n + (step - largest) * (step - largest) - largest * largest).max(0.0), left + one);
+            if best_d - d + price >= 0.0 {
+                continue;
+            }
+            let order = &mut order[..count];
+            order.sort_unstable();
             // a smaller line adds more noise: after a refusal it must cost fewer bits to be taken
             let mut refused = i32::MAX;
             for &key in order.iter() {
@@ -2378,8 +3184,8 @@ impl Granule {
         let (mut a, mut plain) = (0i32, 0i32);
         for q in (0..ix.len()).step_by(4) {
             let v = quad(ix, q).1;
-            a += QUAD_LEN[0][v] as i32 + v.count_ones() as i32;
-            plain += QUAD_LEN[1][v] as i32 + v.count_ones() as i32;
+            a += QUAD_BITS[0][v] as i32;
+            plain += QUAD_BITS[1][v] as i32;
         }
         let mut any = false;
         // a smaller line adds more noise: after a refusal it must cost fewer bits to be taken
@@ -2413,28 +3219,39 @@ impl Granule {
     /// a step takes part at the price at which the next finer step is worth its bits. Steps that are too coarse for
     /// the highest price in use are left out, as in `curve`.
     /// Returns `true` if any point `(d[k], r[k])` on `c` changed.
-    fn lift_curve(&self, b: usize, c: &mut Curve, target: Option<f32>, highest: Option<f32>) -> bool {
+    fn lift_curve(
+        &self,
+        b: usize,
+        c: &mut Curve,
+        target: Option<f32>,
+        highest: Option<f32>,
+        sorted_all: &mut [u64; 193],
+        quad_v: &mut [u8; 48],
+    ) -> bool {
         let shape = &self.tables.shape;
         if !self.airy[b] || c.first >= STEPS - 1 {
             return false;
         }
         let (start, end) = (self.layout.edges[b], self.layout.edges[b + 1]);
         let n = end - start;
+        let nq = n.div_ceil(4);
         let (abs_x, root) = (&self.abs_x[start..end], &self.root[start..end]);
-        let (mut peak_x, mut peak_root) = (0f32, 0f32);
-        for (&x, &r) in abs_x.iter().zip(root) {
-            peak_x = peak_x.max(x);
-            peak_root = peak_root.max(r);
-        }
+        let (peak_x, peak_root) = (self.peak_x[b], self.peak_root[b]);
         let ls = &self.tables.packed.len_sign[HUFF_BOOK[1] as usize];
+        let p2 = [ls[0x00] as u32, ls[0x01] as u32, ls[0x10] as u32, ls[0x11] as u32];
         let mut best = target.map(|p| {
             let k = STEPS - 1 - (c.zero - c.best_e).clamp(0, STEPS as i32 - 1) as usize;
             c.d[k] + p * c.r[k]
         });
         let coarse = highest.or(target).map_or(f32::MAX, |p| 24.0 * p * n as f32);
         let full = shape.lift * self.energy[b];
-        // Pre-sort band lines by descending |x| lazily at most once across all steps `k`.
-        let mut sorted_all = [0u64; 192];
+        // Trim trailing zero lines (e.g. above lowpass in band 21) so scans and sorting skip dead lines.
+        let mut nz = n;
+        while nz > 0 && abs_x[nz - 1] == 0.0 {
+            nz -= 1;
+        }
+        // Pre-sort eligible band lines by descending |x| lazily at most once across all steps `k`.
+        let mut sorted_len = 0usize;
         let mut have_sorted = false;
         let mut modified = false;
         for k in (c.first..STEPS - 1).rev() {
@@ -2465,15 +3282,38 @@ impl Granule {
             let least = shape.lift_least * step;
             let all_zero = peak_q < 1.0;
             let (mut noise, mut left, largest) = if all_zero {
+                if 0.5 * one > full {
+                    break;
+                }
+                if peak_x < least {
+                    continue;
+                }
                 (self.energy[b], 0.0, peak_x)
             } else {
-                let mut ones = 0u32;
-                let mut sum_x_ones = 0f32;
-                let mut largest = 0f32;
-                for (&r, &x) in root.iter().zip(abs_x) {
-                    let is_one = r * inv + shape.round >= 1.0;
+                // 4-wide NEON scan: count `ones` and find `largest` zero-quantized line.
+                let mut ones4 = [0u32; 4];
+                let mut large4 = [0f32; 4];
+                let r_ch = root[..nz].chunks_exact(4);
+                let x_ch = abs_x[..nz].chunks_exact(4);
+                let r_rem = r_ch.remainder();
+                let x_rem = x_ch.remainder();
+                let round = shape.round;
+                for (rc, xc) in r_ch.zip(x_ch) {
+                    for l in 0..4 {
+                        let is_one = rc[l] * inv + round >= 1.0;
+                        ones4[l] += is_one as u32;
+                        let mask = 0u32.wrapping_sub((!is_one) as u32);
+                        let cand = f32::from_bits(xc[l].to_bits() & mask);
+                        large4[l] = if cand > large4[l] { cand } else { large4[l] };
+                    }
+                }
+                let mut ones = ones4[0] + ones4[1] + ones4[2] + ones4[3];
+                let l01 = if large4[1] > large4[0] { large4[1] } else { large4[0] };
+                let l23 = if large4[3] > large4[2] { large4[3] } else { large4[2] };
+                let mut largest = if l23 > l01 { l23 } else { l01 };
+                for (&r, &x) in r_rem.iter().zip(x_rem) {
+                    let is_one = r * inv + round >= 1.0;
                     ones += is_one as u32;
-                    sum_x_ones += if is_one { x } else { 0.0 };
                     let cand = if is_one { 0.0 } else { x };
                     largest = if cand > largest { cand } else { largest };
                 }
@@ -2481,70 +3321,123 @@ impl Granule {
                 if left + 0.5 * one > full {
                     break;
                 }
+                if largest < least {
+                    continue;
+                }
+                let mut sum_x_ones = 0f32;
+                for (&r, &x) in root[..nz].iter().zip(&abs_x[..nz]) {
+                    sum_x_ones += if r * inv + round >= 1.0 { x } else { 0.0 };
+                }
                 let noise = (self.energy[b] + left - 2.0 * step * sum_x_ones).max(0.0);
                 (noise, left, largest)
             };
-            if all_zero && 0.5 * one > full {
-                break;
-            }
-            if largest < least {
-                continue;
-            }
             let mut d = self.distortion(b, noise, left);
             let at_best = self.distortion(b, (noise + (step - largest) * (step - largest) - largest * largest).max(0.0), left + one);
             if at_best - d + price >= 0.0 {
                 continue;
             }
-            let mut ix = [0u16; 192];
-            if !all_zero {
+            let qv = &mut quad_v[..nq];
+            if all_zero {
+                qv.fill(0);
+            } else {
                 noise = 0.0;
                 left = 0.0;
-                for ((q, &r), &x) in ix[..n].iter_mut().zip(root).zip(abs_x) {
-                    let is_one = (r * inv + shape.round) as u16;
-                    *q = is_one;
-                    let y = is_one as f32 * step;
-                    noise += (x - y) * (x - y);
-                    left += y * y;
+                let round = shape.round;
+                let r_ch = root[..nz].chunks_exact(4);
+                let x_ch = abs_x[..nz].chunks_exact(4);
+                let r_rem = r_ch.remainder();
+                let x_rem = x_ch.remainder();
+                let full_q = nz >> 2;
+                let step_bits = step.to_bits();
+                let one_bits = one.to_bits();
+                for ((rc, xc), q_dst) in r_ch.zip(x_ch).zip(&mut qv[..full_q]) {
+                    let mut b4 = [0u8; 4];
+                    let mut e2 = [0f32; 4];
+                    let mut l2 = [0f32; 4];
+                    for l in 0..4 {
+                        let is_one = rc[l] * inv + round >= 1.0;
+                        b4[l] = is_one as u8;
+                        let mask = 0u32.wrapping_sub(is_one as u32);
+                        let y = f32::from_bits(step_bits & mask);
+                        let e = xc[l] - y;
+                        e2[l] = e * e;
+                        l2[l] = f32::from_bits(one_bits & mask);
+                    }
+                    *q_dst = (b4[0] << 3) | (b4[1] << 2) | (b4[2] << 1) | b4[3];
+                    noise += e2[0];
+                    noise += e2[1];
+                    noise += e2[2];
+                    noise += e2[3];
+                    left += l2[0];
+                    left += l2[1];
+                    left += l2[2];
+                    left += l2[3];
+                }
+                if !r_rem.is_empty() {
+                    let mut bits = 0u8;
+                    for (l, (&r, &x)) in r_rem.iter().zip(x_rem).enumerate() {
+                        let is_one = r * inv + round >= 1.0;
+                        bits |= (is_one as u8) << (3 - l);
+                        let y = if is_one { step } else { 0.0 };
+                        noise += (x - y) * (x - y);
+                        left += if is_one { one } else { 0.0 };
+                    }
+                    qv[full_q] = bits;
+                    qv[full_q + 1..].fill(0);
+                } else {
+                    qv[full_q..].fill(0);
                 }
                 d = self.distortion(b, noise, left);
             }
             if !have_sorted {
-                for (i, &x) in abs_x.iter().enumerate() {
-                    sorted_all[i] = ((!x.to_bits()) as u64) << 16 | i as u64;
+                // Find lowest step `k2 <= k` that can still enter this loop (`peak_q < 2.0`) to filter out lines < least_min.
+                let mut min_step = step;
+                for k2 in (c.first..k).rev() {
+                    let e2 = c.zero - (STEPS - 1 - k2) as i32;
+                    if e2 < -UNITY {
+                        break;
+                    }
+                    let inv2 = self.tables.inverse[(e2 + 256) as usize];
+                    if peak_root * inv2 + shape.round >= 2.0 {
+                        break;
+                    }
+                    min_step = self.tables.step[(e2 + 256) as usize];
                 }
-                sorted_all[..n].sort_unstable();
+                let least_floor = shape.lift_least * min_step;
+                sorted_len = 0;
+                for (i, &x) in abs_x[..nz].iter().enumerate() {
+                    sorted_all[sorted_len] = ((!x.to_bits()) as u64) << 16 | i as u64;
+                    sorted_len += (x >= least_floor) as usize;
+                }
+                sorted_all[..sorted_len].sort_unstable();
                 have_sorted = true;
             }
-            let ix = &mut ix[..n];
-            let quad = |ix: &[u16], i: usize| {
-                let q = i & !3;
-                (q, ix[q..(q + 4).min(ix.len())].iter().enumerate().fold(0usize, |v, (k, &x)| v | (x as usize) << (3 - k)))
-            };
             let (mut a, mut plain) = if all_zero {
-                let nq = n.div_ceil(4) as i32;
-                (nq * QUAD_LEN[0][0] as i32, nq * QUAD_LEN[1][0] as i32)
+                (nq as i32 * QUAD_LEN[0][0] as i32, nq as i32 * QUAD_LEN[1][0] as i32)
             } else {
                 let (mut a, mut plain) = (0i32, 0i32);
-                for q in (0..n).step_by(4) {
-                    let v = quad(ix, q).1;
-                    a += QUAD_LEN[0][v] as i32 + v.count_ones() as i32;
-                    plain += QUAD_LEN[1][v] as i32 + v.count_ones() as i32;
+                for &v in qv.iter() {
+                    let v = v as usize;
+                    a += QUAD_BITS[0][v] as i32;
+                    plain += QUAD_BITS[1][v] as i32;
                 }
                 (a, plain)
             };
             let mut any = false;
             let mut refused = i32::MAX;
-            for &key in &sorted_all[..n] {
+            for &key in &sorted_all[..sorted_len] {
                 let i = (key & 0xffff) as usize;
                 let x = abs_x[i];
                 if x < least || left + 0.5 * one > full {
                     break;
                 }
-                if ix[i] != 0 {
+                let qi = i >> 2;
+                let bit = 8u8 >> (i & 3);
+                let v = qv[qi] as usize;
+                if (v & bit as usize) != 0 {
                     continue;
                 }
-                let (q, v) = quad(ix, i);
-                let with = v | 8 >> (i - q);
+                let with = v | bit as usize;
                 let a2 = a + QUAD_LEN[0][with] as i32 - QUAD_LEN[0][v] as i32 + 1;
                 let bits = a2.min(plain + 1) - a.min(plain);
                 if bits >= refused {
@@ -2556,13 +3449,21 @@ impl Granule {
                     refused = bits;
                     continue;
                 }
-                ix[i] = 1;
+                qv[qi] = with as u8;
                 (noise, left, d, a, plain, any, refused) = (n2, left + one, d2, a2, plain + 1, true, i32::MAX);
             }
             if !any {
                 continue;
             }
-            let pairs: u32 = ix.chunks_exact(2).map(|p| ls[(p[0] as usize) << 4 | p[1] as usize] as u32).sum();
+            let full_q = n / 4;
+            let mut pairs = 0u32;
+            for &v in &qv[..full_q] {
+                let v = v as usize;
+                pairs += p2[v >> 2] + p2[v & 3];
+            }
+            if n % 4 >= 2 {
+                pairs += p2[(qv[full_q] as usize) >> 2];
+            }
             let bits = if n % 4 == 0 {
                 pairs.min(a.min(plain) as u32)
             } else {
@@ -2592,13 +3493,17 @@ impl Granule {
     #[inline(always)]
     fn slopes(&self, b: usize, (n, left): (f32, f32)) -> (f32, f32) {
         let w = &self.weight[b];
-        let lost = 1.0 - left * w.energy;
-        let lost = lost.max(0.0);
-        let noise = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(n * w.noise));
+        let lost = (1.0 - left * w.energy).max(0.0);
+        let noise = if w.power == 1.0 {
+            w.scale * w.matter * w.noise
+        } else {
+            w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(n * w.noise))
+        };
         (noise, w.scale * w.loss * 2.0 * lost * w.energy)
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn trim_fused(
         &self,
         price: f32,
@@ -2664,142 +3569,139 @@ impl Granule {
                 if t == 0 {
                     continue;
                 }
-                let end = self.layout.edges[band + 1].min(big);
-                let ls = &packed.len_sign[HUFF_BOOK[t] as usize];
+                let end = self.layout.edges[band + 1].min(big).min(LINES);
+                let book = HUFF_BOOK[t] as usize;
+                let ls = &packed.len_sign[book];
                 let lin = if t >= 16 { LINBITS[t] as u32 } else { 0 };
+                let small_band = bm < 15;
                 let step = band_step[band];
+                let s2 = step * step;
                 let mut state = band_state[band];
                 let mut slope = self.slopes(band, state);
                 let mut ref_n = state.0;
                 let w = &self.weight[band];
                 let exact = self.layout.band_lift[band];
-                let part = |idx: usize, q: u16| {
-                    let y = pow43[q as usize & (POWERS - 1)] * step;
-                    let e = self.abs_x[idx] - y;
-                    (e * e, y * y)
-                };
 
                 if !exact {
-                    for i in (start..end).step_by(2) {
-                        let (a, b) = (ix[i], ix[i + 1]);
-                        if a | b == 0 || (a > 15 && b > 15) {
+                    for (pair_idx, (pair, ax)) in ix[start..end].chunks_exact_mut(2).zip(self.abs_x[start..end].chunks_exact(2)).enumerate() {
+                        let (a, b) = (pair[0], pair[1]);
+                        if (a | b) == 0 {
                             continue;
                         }
-                        let (a1_15, b1_15) = (a.min(15) as usize, b.min(15) as usize);
-                        let (ae1, be1) = ((a > 14) as u32, (b > 14) as u32);
-                        let bits11 = ls[(a1_15 << 4) | b1_15] as u32 + lin * (ae1 + be1);
-                        let (best_p, best_q, best_bits, best_pa, best_pb, pa1, pb1) = if a > 0 && b > 0 {
-                            let (a0, b0) = (a - 1, b - 1);
+                        let a0 = a.saturating_sub(1);
+                        let b0 = b.saturating_sub(1);
+                        let (b11, b00, b01, b10) = if small_band {
+                            let (au, bu, a0u, b0u) = (a as usize, b as usize, a0 as usize, b0 as usize);
+                            let b11 = ls[((au << 4) | bu) & 255] as u32;
+                            let b00 = ls[((a0u << 4) | b0u) & 255] as u32;
+                            let b01 = ls[((a0u << 4) | bu) & 255] as u32;
+                            let b10 = ls[((au << 4) | b0u) & 255] as u32;
+                            if b00 >= b11 && b01 >= b11 && b10 >= b11 {
+                                continue;
+                            }
+                            (b11, b00, b01, b10)
+                        } else {
+                            if a > 15 && b > 15 {
+                                continue;
+                            }
+                            let (a1_15, b1_15) = (a.min(15) as usize, b.min(15) as usize);
+                            let (ae1, be1) = ((a > 14) as u32, (b > 14) as u32);
+                            let b11 = ls[(a1_15 << 4) | b1_15] as u32 + lin * (ae1 + be1);
                             let (a0_15, b0_15) = (a0.min(15) as usize, b0.min(15) as usize);
                             let (ae0, be0) = ((a0 > 14) as u32, (b0 > 14) as u32);
-                            let bits00 = ls[(a0_15 << 4) | b0_15] as u32 + lin * (ae0 + be0);
-                            let bits01 = ls[(a0_15 << 4) | b1_15] as u32 + lin * (ae0 + be1);
-                            let bits10 = ls[(a1_15 << 4) | b0_15] as u32 + lin * (ae1 + be0);
-                            if bits00 >= bits11 && bits01 >= bits11 && bits10 >= bits11 {
+                            let b00 = ls[(a0_15 << 4) | b0_15] as u32 + lin * (ae0 + be0);
+                            let b01 = ls[(a0_15 << 4) | b1_15] as u32 + lin * (ae0 + be1);
+                            let b10 = ls[(a1_15 << 4) | b0_15] as u32 + lin * (ae1 + be0);
+                            if b00 >= b11 && b01 >= b11 && b10 >= b11 {
                                 continue;
                             }
-                            let pa1 = part(i, a);
-                            let pb1 = part(i + 1, b);
-                            let pa0 = part(i, a0);
-                            let pb0 = part(i + 1, b0);
-                            let ca1 = pa1.0 * slope.0 - pa1.1 * slope.1;
-                            let cb1 = pb1.0 * slope.0 - pb1.1 * slope.1;
-                            let ca0 = pa0.0 * slope.0 - pa0.1 * slope.1;
-                            let cb0 = pb0.0 * slope.0 - pb0.1 * slope.1;
-                            let j00 = ca0 + cb0 + price * bits00 as f32;
-                            let j01 = ca0 + cb1 + price * bits01 as f32;
-                            let j10 = ca1 + cb0 + price * bits10 as f32;
-                            let j11 = ca1 + cb1 + price * bits11 as f32;
-                            let mut bj = j00;
-                            let mut res = (a0, b0, bits00, pa0, pb0, pa1, pb1);
-                            if j01 < bj { bj = j01; res = (a0, b, bits01, pa0, pb1, pa1, pb1); }
-                            if j10 < bj { bj = j10; res = (a, b0, bits10, pa1, pb0, pa1, pb1); }
-                            if j11 < bj { res = (a, b, bits11, pa1, pb1, pa1, pb1); }
-                            res
-                        } else if a > 0 {
-                            let a0 = a - 1;
-                            let bits0 = ls[(a0.min(15) as usize) << 4] as u32 + lin * (a0 > 14) as u32;
-                            if bits0 >= bits11 {
-                                continue;
-                            }
-                            let pa1 = part(i, a);
-                            let pa0 = part(i, a0);
-                            let ca1 = pa1.0 * slope.0 - pa1.1 * slope.1;
-                            let ca0 = pa0.0 * slope.0 - pa0.1 * slope.1;
-                            if ca1 + price * (bits11 as f32) < ca0 + price * (bits0 as f32) {
-                                continue;
-                            }
-                            (a0, 0, bits0, pa0, (0.0, 0.0), pa1, (0.0, 0.0))
-                        } else {
-                            let b0 = b - 1;
-                            let bits0 = ls[b0.min(15) as usize] as u32 + lin * (b0 > 14) as u32;
-                            if bits0 >= bits11 {
-                                continue;
-                            }
-                            let pb1 = part(i + 1, b);
-                            let pb0 = part(i + 1, b0);
-                            let cb1 = pb1.0 * slope.0 - pb1.1 * slope.1;
-                            let cb0 = pb0.0 * slope.0 - pb0.1 * slope.1;
-                            if cb1 + price * (bits11 as f32) < cb0 + price * (bits0 as f32) {
-                                continue;
-                            }
-                            (0, b0, bits0, (0.0, 0.0), pb0, (0.0, 0.0), pb1)
+                            (b11, b00, b01, b10)
                         };
-                        if (best_p, best_q) != (a, b) {
-                            state = ((state.0 + best_pa.0 - pa1.0).max(0.0), state.1 + best_pa.1 - pa1.1);
-                            state = ((state.0 + best_pb.0 - pb1.0).max(0.0), state.1 + best_pb.1 - pb1.1);
-                            let lost = (1.0 - state.1 * w.energy).max(0.0);
-                            slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
-                            if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
-                                slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
-                                ref_n = state.0;
-                            }
-                            bits_saved += bits11 as isize - best_bits as isize;
-                            if (i + 2 >= big && best_p <= 1 && best_q <= 1)
-                                || (a == bm && best_p < a && crosses_table_bound(a))
-                                || (b == bm && best_q < b && crosses_table_bound(b))
-                            {
-                                replan = true;
-                            }
-                            if best_p != a {
-                                push_undo(i, a);
-                            }
-                            if best_q != b {
-                                push_undo(i + 1, b);
-                            }
-                            changed_mask |= 1u64 << band;
-                            (ix[i], ix[i + 1]) = (best_p, best_q);
+                        let (win, e2, y2) =
+                            eval_trim_pair(pow43, ax[0], ax[1], a, b, a0, b0, b00, b01, b10, b11, step, slope, price);
+                        let best_p = if (win & 2) != 0 { a } else { a0 };
+                        let best_q = if (win & 1) != 0 { b } else { b0 };
+                        if best_p == a && best_q == b {
+                            continue;
                         }
+                        let (pa1, pb1, pa0, pb0) = ((e2[0], y2[0]), (e2[1], y2[1]), (e2[2], y2[2]), (e2[3], y2[3]));
+                        let best_bits = match win {
+                            0 => b00,
+                            1 => b01,
+                            _ => b10,
+                        };
+                        let (bpa, pa1_u) = if a > 0 { (if best_p != a { pa0 } else { pa1 }, pa1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                        let (bpb, pb1_u) = if b > 0 { (if best_q != b { pb0 } else { pb1 }, pb1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                        state = ((state.0 + bpa.0 - pa1_u.0).max(0.0), state.1 + bpa.1 - pa1_u.1);
+                        state = ((state.0 + bpb.0 - pb1_u.0).max(0.0), state.1 + bpb.1 - pb1_u.1);
+                        let lost = (1.0 - state.1 * w.energy).max(0.0);
+                        slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
+                        if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
+                            slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
+                            ref_n = state.0;
+                        }
+                        bits_saved += b11 as isize - best_bits as isize;
+                        let i = start + 2 * pair_idx;
+                        if (i + 2 >= big && best_p <= 1 && best_q <= 1)
+                            || (a == bm && best_p < a && crosses_table_bound(a))
+                            || (b == bm && best_q < b && crosses_table_bound(b))
+                        {
+                            replan = true;
+                        }
+                        if best_p != a {
+                            push_undo(i, a);
+                        }
+                        if best_q != b {
+                            push_undo(i + 1, b);
+                        }
+                        changed_mask |= 1u64 << band;
+                        (pair[0], pair[1]) = (best_p, best_q);
                     }
                 } else {
                     let nv = state.0 * w.noise;
                     let mut cur_nt = w.scale * w.matter * if w.power == 1.0 { nv } else { fast_exp2(w.power * fast_log2(nv)) };
                     let lost0 = if w.energy == 0.0 { 0.0 } else { (1.0 - state.1 * w.energy).max(0.0) };
                     let mut cur_d = cur_nt + w.scale * w.loss * (lost0 * lost0);
-                    let mut inv_n = if state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
-                    for i in (start..end).step_by(2) {
-                        let (a, b) = (ix[i], ix[i + 1]);
-                        if a | b == 0 || (a > 15 && b > 15) {
+                    let mut inv_n = if w.power != 1.0 && state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
+                    for (pair_idx, (pair, ax)) in ix[start..end].chunks_exact_mut(2).zip(self.abs_x[start..end].chunks_exact(2)).enumerate() {
+                        let (a, b) = (pair[0], pair[1]);
+                        if (a | b) == 0 {
                             continue;
                         }
-                        let (a1_15, b1_15) = (a.min(15) as usize, b.min(15) as usize);
-                        let (ae1, be1) = ((a > 14) as u32, (b > 14) as u32);
-                        let bits11 = ls[(a1_15 << 4) | b1_15] as u32 + lin * (ae1 + be1);
-                        let mut next_cur_d = cur_d;
-                        let mut next_cur_nt = cur_nt;
-                        let (best_p, best_q, best_bits, best_pa, best_pb, pa1, pb1) = if a > 0 && b > 0 {
-                            let (a0, b0) = (a - 1, b - 1);
-                            let (a0_15, b0_15) = (a0.min(15) as usize, b0.min(15) as usize);
-                            let (ae0, be0) = ((a0 > 14) as u32, (b0 > 14) as u32);
-                            let bits00 = ls[(a0_15 << 4) | b0_15] as u32 + lin * (ae0 + be0);
-                            let bits01 = ls[(a0_15 << 4) | b1_15] as u32 + lin * (ae0 + be1);
-                            let bits10 = ls[(a1_15 << 4) | b0_15] as u32 + lin * (ae1 + be0);
-                            if bits00 >= bits11 && bits01 >= bits11 && bits10 >= bits11 {
+                        let a0 = a.saturating_sub(1);
+                        let b0 = b.saturating_sub(1);
+                        let (b11, b00, b01, b10) = if small_band {
+                            let (au, bu, a0u, b0u) = (a as usize, b as usize, a0 as usize, b0 as usize);
+                            let b11 = ls[((au << 4) | bu) & 255] as u32;
+                            let b00 = ls[((a0u << 4) | b0u) & 255] as u32;
+                            let b01 = ls[((a0u << 4) | bu) & 255] as u32;
+                            let b10 = ls[((au << 4) | b0u) & 255] as u32;
+                            if b00 >= b11 && b01 >= b11 && b10 >= b11 {
                                 continue;
                             }
+                            (b11, b00, b01, b10)
+                        } else {
+                            if a > 15 && b > 15 {
+                                continue;
+                            }
+                            let (a1_15, b1_15) = (a.min(15) as usize, b.min(15) as usize);
+                            let (ae1, be1) = ((a > 14) as u32, (b > 14) as u32);
+                            let b11 = ls[(a1_15 << 4) | b1_15] as u32 + lin * (ae1 + be1);
+                            let (a0_15, b0_15) = (a0.min(15) as usize, b0.min(15) as usize);
+                            let (ae0, be0) = ((a0 > 14) as u32, (b0 > 14) as u32);
+                            let b00 = ls[(a0_15 << 4) | b0_15] as u32 + lin * (ae0 + be0);
+                            let b01 = ls[(a0_15 << 4) | b1_15] as u32 + lin * (ae0 + be1);
+                            let b10 = ls[(a1_15 << 4) | b0_15] as u32 + lin * (ae1 + be0);
+                            if b00 >= b11 && b01 >= b11 && b10 >= b11 {
+                                continue;
+                            }
+                            (b11, b00, b01, b10)
+                        };
+                        let mut next_cur_d = cur_d;
+                        let mut next_cur_nt = cur_nt;
+                        let (best_p, best_q, best_bits, bpa, bpb, pa1_u, pb1_u) = if (a | b) <= 1 {
+                            let (ax0, ax1) = (ax[0], ax[1]);
                             if a == 1 && b == 1 {
-                                let (ax0, ax1) = (self.abs_x[i], self.abs_x[i + 1]);
-                                let s2 = step * step;
                                 let pa0 = (ax0 * ax0, 0.0);
                                 let pb0 = (ax1 * ax1, 0.0);
                                 let (ea1, eb1) = (ax0 - step, ax1 - step);
@@ -2810,132 +3712,115 @@ impl Granule {
                                 let (d00, nt00) = exact_dist(w, state.0, inv_n, cur_nt, dn_a + dn_b, state.1 - 2.0 * s2);
                                 let (d01, nt01) = exact_dist(w, state.0, inv_n, cur_nt, dn_a, state.1 - s2);
                                 let (d10, nt10) = exact_dist(w, state.0, inv_n, cur_nt, dn_b, state.1 - s2);
-                                let j00 = d00 + price * bits00 as f32;
-                                let j01 = d01 + price * bits01 as f32;
-                                let j10 = d10 + price * bits10 as f32;
-                                let j11 = cur_d + price * bits11 as f32;
+                                let j00 = d00 + price * b00 as f32;
+                                let j01 = d01 + price * b01 as f32;
+                                let j10 = d10 + price * b10 as f32;
+                                let j11 = cur_d + price * b11 as f32;
                                 let mut bj = j00;
-                                let mut res = (0, 0, bits00, pa0, pb0, pa1, pb1);
-                                next_cur_d = d00;
-                                next_cur_nt = nt00;
-                                if j01 < bj { bj = j01; res = (0, 1, bits01, pa0, pb1, pa1, pb1); next_cur_d = d01; next_cur_nt = nt01; }
-                                if j10 < bj { bj = j10; res = (1, 0, bits10, pa1, pb0, pa1, pb1); next_cur_d = d10; next_cur_nt = nt10; }
-                                if j11 < bj { res = (1, 1, bits11, pa1, pb1, pa1, pb1); next_cur_d = cur_d; next_cur_nt = cur_nt; }
-                                res
-                            } else {
-                                let pa1 = part(i, a);
-                                let pb1 = part(i + 1, b);
-                                let pa0 = part(i, a0);
-                                let pb0 = part(i + 1, b0);
-                                let ca1 = pa1.0 * slope.0 - pa1.1 * slope.1;
-                                let cb1 = pb1.0 * slope.0 - pb1.1 * slope.1;
-                                let ca0 = pa0.0 * slope.0 - pa0.1 * slope.1;
-                                let cb0 = pb0.0 * slope.0 - pb0.1 * slope.1;
-                                let j00 = ca0 + cb0 + price * bits00 as f32;
-                                let j01 = ca0 + cb1 + price * bits01 as f32;
-                                let j10 = ca1 + cb0 + price * bits10 as f32;
-                                let j11 = ca1 + cb1 + price * bits11 as f32;
-                                let mut bj = j00;
-                                let mut res = (a0, b0, bits00, pa0, pb0, pa1, pb1);
-                                if j01 < bj { bj = j01; res = (a0, b, bits01, pa0, pb1, pa1, pb1); }
-                                if j10 < bj { bj = j10; res = (a, b0, bits10, pa1, pb0, pa1, pb1); }
-                                if j11 < bj { res = (a, b, bits11, pa1, pb1, pa1, pb1); }
-                                res
-                            }
-                        } else if a > 0 {
-                            let a0 = a - 1;
-                            let bits0 = ls[(a0.min(15) as usize) << 4] as u32 + lin * (a0 > 14) as u32;
-                            if bits0 >= bits11 {
-                                continue;
-                            }
-                            let (pa1, pa0) = if a == 1 {
-                                let ax = self.abs_x[i];
-                                let ea = ax - step;
-                                let pa1 = (ea * ea, step * step);
-                                let pa0 = (ax * ax, 0.0);
-                                let (d0, nt0) = exact_dist(w, state.0, inv_n, cur_nt, pa0.0 - pa1.0, state.1 - pa1.1);
-                                if cur_d + price * (bits11 as f32) < d0 + price * (bits0 as f32) {
+                                let mut win = 0u32;
+                                let c01 = j01 < bj;
+                                bj = if c01 { j01 } else { bj };
+                                win = if c01 { 1 } else { win };
+                                let c10 = j10 < bj;
+                                bj = if c10 { j10 } else { bj };
+                                win = if c10 { 2 } else { win };
+                                if j11 < bj {
+                                    continue;
+                                }
+                                match win {
+                                    0 => {
+                                        next_cur_d = d00;
+                                        next_cur_nt = nt00;
+                                        (0, 0, b00, pa0, pb0, pa1, pb1)
+                                    }
+                                    1 => {
+                                        next_cur_d = d01;
+                                        next_cur_nt = nt01;
+                                        (0, 1, b01, pa0, pb1, pa1, pb1)
+                                    }
+                                    _ => {
+                                        next_cur_d = d10;
+                                        next_cur_nt = nt10;
+                                        (1, 0, b10, pa1, pb0, pa1, pb1)
+                                    }
+                                }
+                            } else if a == 1 {
+                                let ea = ax0 - step;
+                                let pa1 = (ea * ea, s2);
+                                let pa0 = (ax0 * ax0, 0.0);
+                                let (d0, nt0) = exact_dist(w, state.0, inv_n, cur_nt, pa0.0 - pa1.0, state.1 - s2);
+                                if cur_d + price * (b11 as f32) < d0 + price * (b00 as f32) {
                                     continue;
                                 }
                                 next_cur_d = d0;
                                 next_cur_nt = nt0;
-                                (pa1, pa0)
+                                (0, 0, b00, pa0, (0.0, 0.0), pa1, (0.0, 0.0))
                             } else {
-                                let pa1 = part(i, a);
-                                let pa0 = part(i, a0);
-                                let ca1 = pa1.0 * slope.0 - pa1.1 * slope.1;
-                                let ca0 = pa0.0 * slope.0 - pa0.1 * slope.1;
-                                if ca1 + price * (bits11 as f32) < ca0 + price * (bits0 as f32) {
+                                let eb = ax1 - step;
+                                let pb1 = (eb * eb, s2);
+                                let pb0 = (ax1 * ax1, 0.0);
+                                let (d0, nt0) = exact_dist(w, state.0, inv_n, cur_nt, pb0.0 - pb1.0, state.1 - s2);
+                                if cur_d + price * (b11 as f32) < d0 + price * (b00 as f32) {
                                     continue;
                                 }
-                                (pa1, pa0)
-                            };
-                            (a0, 0, bits0, pa0, (0.0, 0.0), pa1, (0.0, 0.0))
+                                next_cur_d = d0;
+                                next_cur_nt = nt0;
+                                (0, 0, b00, (0.0, 0.0), pb0, (0.0, 0.0), pb1)
+                            }
                         } else {
-                            let b0 = b - 1;
-                            let bits0 = ls[b0.min(15) as usize] as u32 + lin * (b0 > 14) as u32;
-                            if bits0 >= bits11 {
+                            let (win, e2, y2) =
+                                eval_trim_pair(pow43, ax[0], ax[1], a, b, a0, b0, b00, b01, b10, b11, step, slope, price);
+                            let best_p = if (win & 2) != 0 { a } else { a0 };
+                            let best_q = if (win & 1) != 0 { b } else { b0 };
+                            if best_p == a && best_q == b {
                                 continue;
                             }
-                            let (pb1, pb0) = if b == 1 {
-                                let ax = self.abs_x[i + 1];
-                                let eb = ax - step;
-                                let pb1 = (eb * eb, step * step);
-                                let pb0 = (ax * ax, 0.0);
-                                let (d0, nt0) = exact_dist(w, state.0, inv_n, cur_nt, pb0.0 - pb1.0, state.1 - pb1.1);
-                                if cur_d + price * (bits11 as f32) < d0 + price * (bits0 as f32) {
-                                    continue;
-                                }
-                                next_cur_d = d0;
-                                next_cur_nt = nt0;
-                                (pb1, pb0)
-                            } else {
-                                let pb1 = part(i + 1, b);
-                                let pb0 = part(i + 1, b0);
-                                let cb1 = pb1.0 * slope.0 - pb1.1 * slope.1;
-                                let cb0 = pb0.0 * slope.0 - pb0.1 * slope.1;
-                                if cb1 + price * (bits11 as f32) < cb0 + price * (bits0 as f32) {
-                                    continue;
-                                }
-                                (pb1, pb0)
+                            let (pa1, pb1, pa0, pb0) = ((e2[0], y2[0]), (e2[1], y2[1]), (e2[2], y2[2]), (e2[3], y2[3]));
+                            let best_bits = match win {
+                                0 => b00,
+                                1 => b01,
+                                _ => b10,
                             };
-                            (0, b0, bits0, (0.0, 0.0), pb0, (0.0, 0.0), pb1)
+                            let (bpa, pa1_u) = if a > 0 { (if best_p != a { pa0 } else { pa1 }, pa1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                            let (bpb, pb1_u) = if b > 0 { (if best_q != b { pb0 } else { pb1 }, pb1) } else { ((0.0, 0.0), (0.0, 0.0)) };
+                            (best_p, best_q, best_bits, bpa, bpb, pa1_u, pb1_u)
                         };
-                        if (best_p, best_q) != (a, b) {
-                            state = ((state.0 + best_pa.0 - pa1.0).max(0.0), state.1 + best_pa.1 - pa1.1);
-                            state = ((state.0 + best_pb.0 - pb1.0).max(0.0), state.1 + best_pb.1 - pb1.1);
-                            if a <= 1 && b <= 1 {
-                                cur_d = next_cur_d;
-                                cur_nt = next_cur_nt;
-                            } else {
-                                let nv = state.0 * w.noise;
-                                cur_nt = w.scale * w.matter * if w.power == 1.0 { nv } else { fast_exp2(w.power * fast_log2(nv)) };
-                                let lost = if w.energy == 0.0 { 0.0 } else { (1.0 - state.1 * w.energy).max(0.0) };
-                                cur_d = cur_nt + w.scale * w.loss * (lost * lost);
-                            }
-                            inv_n = if state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
-                            let lost = (1.0 - state.1 * w.energy).max(0.0);
-                            slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
-                            if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
-                                slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
-                                ref_n = state.0;
-                            }
-                            bits_saved += bits11 as isize - best_bits as isize;
-                            if (i + 2 >= big && best_p <= 1 && best_q <= 1)
-                                || (a == bm && best_p < a && crosses_table_bound(a))
-                                || (b == bm && best_q < b && crosses_table_bound(b))
-                            {
-                                replan = true;
-                            }
-                            if best_p != a {
-                                push_undo(i, a);
-                            }
-                            if best_q != b {
-                                push_undo(i + 1, b);
-                            }
-                            changed_mask |= 1u64 << band;
-                            (ix[i], ix[i + 1]) = (best_p, best_q);
+                        state = ((state.0 + bpa.0 - pa1_u.0).max(0.0), state.1 + bpa.1 - pa1_u.1);
+                        state = ((state.0 + bpb.0 - pb1_u.0).max(0.0), state.1 + bpb.1 - pb1_u.1);
+                        if (a | b) <= 1 {
+                            cur_d = next_cur_d;
+                            cur_nt = next_cur_nt;
+                        } else {
+                            let nv = state.0 * w.noise;
+                            cur_nt = w.scale * w.matter * if w.power == 1.0 { nv } else { fast_exp2(w.power * fast_log2(nv)) };
+                            let lost = if w.energy == 0.0 { 0.0 } else { (1.0 - state.1 * w.energy).max(0.0) };
+                            cur_d = cur_nt + w.scale * w.loss * (lost * lost);
                         }
+                        if w.power != 1.0 {
+                            inv_n = if state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
+                        }
+                        let lost = (1.0 - state.1 * w.energy).max(0.0);
+                        slope.1 = w.scale * w.loss * 2.0 * lost * w.energy;
+                        if w.power != 1.0 && (state.0 - ref_n).abs() > 0.05 * ref_n {
+                            slope.0 = w.scale * w.matter * w.noise * w.power * fast_exp2((w.power - 1.0) * fast_log2(state.0 * w.noise));
+                            ref_n = state.0;
+                        }
+                        bits_saved += b11 as isize - best_bits as isize;
+                        let i = start + 2 * pair_idx;
+                        if (i + 2 >= big && best_p <= 1 && best_q <= 1)
+                            || (a == bm && best_p < a && crosses_table_bound(a))
+                            || (b == bm && best_q < b && crosses_table_bound(b))
+                        {
+                            replan = true;
+                        }
+                        if best_p != a {
+                            push_undo(i, a);
+                        }
+                        if best_q != b {
+                            push_undo(i + 1, b);
+                        }
+                        changed_mask |= 1u64 << band;
+                        (pair[0], pair[1]) = (best_p, best_q);
                     }
                 }
                 band_state[band] = state;
@@ -2969,38 +3854,44 @@ impl Granule {
                     let mut cur_nt = w.scale * w.matter * if w.power == 1.0 { nv } else { fast_exp2(w.power * fast_log2(nv)) };
                     let lost0 = if w.energy == 0.0 { 0.0 } else { (1.0 - state.1 * w.energy).max(0.0) };
                     let mut cur_d = cur_nt + w.scale * w.loss * (lost0 * lost0);
-                    let mut inv_n = if state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
-                    for i in (lo..hi).step_by(2) {
-                        if ix[i] | ix[i + 1] == 0 {
-                            continue;
-                        }
-                        let q = i - (i - big) % 4;
-                        let mut v = (ix[q] * 8 + ix[q + 1] * 4 + ix[q + 2] * 2 + ix[q + 3]) as usize;
-                        for k in i..i + 2 {
-                            if ix[k] == 1 {
-                                let without = v & !(8 >> (k - q));
-                                let saved_bits = len[v] as isize + 1 - len[without] as isize;
-                                let ax = self.abs_x[k];
-                                let e1 = ax - step;
-                                let dn = ax * ax - e1 * e1;
-                                let new_l = state.1 - s2;
-                                let (d_without, nt_without) = exact_dist(w, state.0, inv_n, cur_nt, dn, new_l);
-                                if d_without - cur_d < price * saved_bits as f32 {
-                                    state = ((state.0 + dn).max(0.0), new_l);
-                                    cur_d = d_without;
-                                    cur_nt = nt_without;
-                                    inv_n = if state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
-                                    push_undo(k, 1);
-                                    ix[k] = 0;
-                                    v = without;
-                                    bits_saved += saved_bits;
-                                    changed_mask |= 1u64 << band;
-                                    if q + 4 >= limit && without == 0 {
-                                        replan = true;
+                    let mut inv_n = if w.power != 1.0 && state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
+                    let mut q = lo - ((lo - big) & 3);
+                    while q < hi {
+                        let v0 = (((ix[q] << 3) | (ix[q + 1] << 2) | (ix[q + 2] << 1) | ix[q + 3]) & 15) as usize;
+                        if v0 != 0 {
+                            let mut v = v0;
+                            let k_lo = q.max(lo);
+                            let k_hi = (q + 4).min(hi);
+                            for k in k_lo..k_hi {
+                                let bit = 8usize >> (k - q);
+                                if (v & bit) != 0 {
+                                    let without = v & !bit;
+                                    let saved_bits = len[v & 15] as isize + 1 - len[without & 15] as isize;
+                                    let ax = self.abs_x[k];
+                                    let e1 = ax - step;
+                                    let dn = ax * ax - e1 * e1;
+                                    let new_l = state.1 - s2;
+                                    let (d_without, nt_without) = exact_dist(w, state.0, inv_n, cur_nt, dn, new_l);
+                                    if d_without - cur_d < price * saved_bits as f32 {
+                                        state = ((state.0 + dn).max(0.0), new_l);
+                                        cur_d = d_without;
+                                        cur_nt = nt_without;
+                                        if w.power != 1.0 {
+                                            inv_n = if state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
+                                        }
+                                        push_undo(k, 1);
+                                        ix[k] = 0;
+                                        v = without;
+                                        bits_saved += saved_bits;
+                                        changed_mask |= 1u64 << band;
+                                        if q + 4 >= limit && without == 0 {
+                                            replan = true;
+                                        }
                                     }
                                 }
                             }
                         }
+                        q += 4;
                     }
                 } else {
                     let mut slope = self.slopes(band, state);
@@ -3009,13 +3900,14 @@ impl Granule {
                         if ix[i] | ix[i + 1] == 0 {
                             continue;
                         }
-                        let q = i - (i - big) % 4;
-                        let mut v = (ix[q] * 8 + ix[q + 1] * 4 + ix[q + 2] * 2 + ix[q + 3]) as usize;
+                        let q = i - ((i - big) & 3);
+                        let mut v = (((ix[q] << 3) | (ix[q + 1] << 2) | (ix[q + 2] << 1) | ix[q + 3]) & 15) as usize;
                         let mut any = false;
                         for k in i..i + 2 {
-                            if ix[k] == 1 {
-                                let without = v & !(8 >> (k - q));
-                                let saved_bits = len[v] as isize + 1 - len[without] as isize;
+                            let bit = 8usize >> (k - q);
+                            if (v & bit) != 0 {
+                                let without = v & !bit;
+                                let saved_bits = len[v & 15] as isize + 1 - len[without & 15] as isize;
                                 let ax = self.abs_x[k];
                                 let e1 = ax - step;
                                 let dn = ax * ax - e1 * e1;
@@ -3202,7 +4094,9 @@ impl PendingMeasureBatch {
                 if g.airy[b] {
                     let old_c = g.prebaked_est.is_some().then(|| g.curves[b].clone());
                     let mut curves = core::mem::take(&mut g.curves);
-                    let changed = g.lift_curve(b, &mut curves[b], tp, hi_price);
+                    let mut sorted_all = [0u64; 193];
+                    let mut quad_v = [0u8; 48];
+                    let changed = g.lift_curve(b, &mut curves[b], tp, hi_price, &mut sorted_all, &mut quad_v);
                     if changed {
                         if let (Some(old_c), Some(ref mut pe), Some((ref prices, _))) = (old_c, &mut g.prebaked_est, &cbr_prices) {
                             let lo = pe.lowest;
@@ -3317,8 +4211,28 @@ fn below_sum(a: &[f32], b: &[f32], limit: f32) -> Option<(f32, usize)> {
     None
 }
 
+/// The least element of `a[i] + b[i]` for 16-element long-block gain arrays (pure 4-wide NEON, branchless).
+#[inline(always)]
+fn min_sum_16(a: &[f32; 16], b: &[f32; 16]) -> f32 {
+    let mut s = [0f32; 16];
+    for i in 0..16 {
+        s[i] = a[i] + b[i];
+    }
+    let mut m = [0f32; 8];
+    for i in 0..8 {
+        m[i] = if s[i + 8] < s[i] { s[i + 8] } else { s[i] };
+    }
+    let mut m4 = [0f32; 4];
+    for i in 0..4 {
+        m4[i] = if m[i + 4] < m[i] { m[i + 4] } else { m[i] };
+    }
+    let m01 = if m4[1] < m4[0] { m4[1] } else { m4[0] };
+    let m23 = if m4[3] < m4[2] { m4[3] } else { m4[2] };
+    if m23 < m01 { m23 } else { m01 }
+}
+
 /// Simultaneous `least` for both `pre = false` (offset 0) and `pre = true` (offset `pre_off`), `top = 3`,
-/// with compile-time constant `SHIFT` and tight buffer size `M` so LLVM emits NEON `fminnm.4s`.
+/// with compile-time constant `SHIFT` and exact buffer size `M = G + 9*SHIFT` (no zero-init `memset`).
 #[inline]
 fn least_dual_n_shift<const G: usize, const M: usize, const SHIFT: usize>(
     cost: &[f32],
@@ -3326,61 +4240,119 @@ fn least_dual_n_shift<const G: usize, const M: usize, const SHIFT: usize>(
     plain: &mut [[f32; G]; 4],
     pre: &mut [[f32; G]; 4],
 ) {
-    let need = (G + pre_off + SHIFT * 7).min(M);
-    let len = cost.len().min(need);
-    let mut m = [0.0f32; M];
-    m[..len].copy_from_slice(&cost[..len]);
-    if len < need {
-        m[len..need].fill(f32::MAX);
+    // n = 0: direct add from `cost` without copying.
+    let sp0 = &mut plain[0];
+    let sq0 = &mut pre[0];
+    let cp = &cost[pre_off..pre_off + G];
+    for i in 0..G {
+        sp0[i] += cost[i];
+        sq0[i] += cp[i];
     }
-    for n in 0..4 {
-        if n > 0 {
-            let by = SHIFT << (n - 1);
-            let rest = (G + pre_off + SHIFT * (8 - (1 << n))).min(M - by);
-            for i in 0..rest {
-                let (a, b) = (m[i], m[i + by]);
-                m[i] = if b < a { b } else { a };
-            }
-        }
-        let sp = &mut plain[n];
-        let sq = &mut pre[n];
-        for i in 0..G {
-            sp[i] += m[i];
-            sq[i] += m[i + pre_off];
-        }
+    // n = 1: initialize all `M` entries of `m` directly (dead-store eliminates zero init).
+    let mut m = [0.0f32; M];
+    let c0 = &cost[..M];
+    let c1 = &cost[SHIFT..SHIFT + M];
+    for i in 0..M {
+        let (a, b) = (c0[i], c1[i]);
+        m[i] = if b < a { b } else { a };
+    }
+    let sp1 = &mut plain[1];
+    let sq1 = &mut pre[1];
+    for i in 0..G {
+        sp1[i] += m[i];
+        sq1[i] += m[i + pre_off];
+    }
+    // n = 2 (by = 2*SHIFT)
+    let by2 = 2 * SHIFT;
+    let rest2 = M - by2;
+    for i in 0..rest2 {
+        let (a, b) = (m[i], m[i + by2]);
+        m[i] = if b < a { b } else { a };
+    }
+    let sp2 = &mut plain[2];
+    let sq2 = &mut pre[2];
+    for i in 0..G {
+        sp2[i] += m[i];
+        sq2[i] += m[i + pre_off];
+    }
+    // n = 3 (by = 4*SHIFT)
+    let by3 = 4 * SHIFT;
+    let rest3 = (G + pre_off).min(M - by3);
+    for i in 0..rest3 {
+        let (a, b) = (m[i], m[i + by3]);
+        m[i] = if b < a { b } else { a };
+    }
+    let sp3 = &mut plain[3];
+    let sq3 = &mut pre[3];
+    for i in 0..G {
+        sp3[i] += m[i];
+        sq3[i] += m[i + pre_off];
     }
 }
 
-/// Adds to `sum[n][i]` the least of `cost[i + SHIFT * sf]` for sf below 2^n, for n up to `top`.
+/// Adds to `sum[n][i]` the least of `cost[i + SHIFT * sf]` for sf below 2^n, for n up to `TOP` (`3` or `4`).
+/// Static unrolling ensures compile-time constant `by >= 4` and `rest` so LLVM emits pure 4-wide NEON with zero bounds checks.
 #[inline]
-fn least_n_shift<const G: usize, const M: usize, const SHIFT: usize>(cost: &[f32], sum: &mut [[f32; G]; 5], top: usize) {
-    let need = (G + SHIFT * ((1 << top) - 1)).min(M);
-    let len = cost.len().min(need);
-    let mut m = [0.0f32; M];
-    m[..len].copy_from_slice(&cost[..len]);
-    if len < need {
-        m[len..need].fill(f32::MAX);
+fn least_n_shift<const G: usize, const M: usize, const SHIFT: usize, const TOP: usize>(cost: &[f32], sum: &mut [[f32; G]; 5]) {
+    // n = 0: direct add from `cost`.
+    let s0 = &mut sum[0];
+    for i in 0..G {
+        s0[i] += cost[i];
     }
-    for (n, sum) in sum.iter_mut().enumerate().take(top + 1) {
-        if n > 0 {
-            let by = SHIFT << (n - 1);
-            let rest = (G + SHIFT * ((1 << top) - (1 << n))).min(M - by);
-            for i in 0..rest {
-                let (a, b) = (m[i], m[i + by]);
-                m[i] = if b < a { b } else { a };
-            }
-        }
+    // n = 1 (by = SHIFT): write all `M` elements directly (eliminates zero-init).
+    let mut m = [0.0f32; M];
+    let c0 = &cost[..M];
+    let c1 = &cost[SHIFT..SHIFT + M];
+    for i in 0..M {
+        let (a, b) = (c0[i], c1[i]);
+        m[i] = if b < a { b } else { a };
+    }
+    let s1 = &mut sum[1];
+    for i in 0..G {
+        s1[i] += m[i];
+    }
+    // n = 2 (by = 2 * SHIFT)
+    let by2 = 2 * SHIFT;
+    let rest2 = M - by2;
+    for i in 0..rest2 {
+        let (a, b) = (m[i], m[i + by2]);
+        m[i] = if b < a { b } else { a };
+    }
+    let s2 = &mut sum[2];
+    for i in 0..G {
+        s2[i] += m[i];
+    }
+    // n = 3 (by = 4 * SHIFT)
+    let by3 = 4 * SHIFT;
+    let rest3 = if TOP == 3 { G } else { M - by2 - by3 };
+    for i in 0..rest3 {
+        let (a, b) = (m[i], m[i + by3]);
+        m[i] = if b < a { b } else { a };
+    }
+    let s3 = &mut sum[3];
+    for i in 0..G {
+        s3[i] += m[i];
+    }
+    // n = 4 (by = 8 * SHIFT)
+    if TOP >= 4 {
+        let by4 = 8 * SHIFT;
         for i in 0..G {
-            sum[i] += m[i];
+            let (a, b) = (m[i], m[i + by4]);
+            m[i] = if b < a { b } else { a };
+        }
+        let s4 = &mut sum[4];
+        for i in 0..G {
+            s4[i] += m[i];
         }
     }
 }
 
 fn least(cost: &[f32], shift: usize, sum: &mut [[f32; GAINS]; 5], top: usize) {
-    if shift == 2 {
-        least_n_shift::<GAINS, { GAINS + 64 }, 2>(cost, sum, top);
-    } else {
-        least_n_shift::<GAINS, { GAINS + 64 }, 4>(cost, sum, top);
+    match (shift, top) {
+        (2, 3) => least_n_shift::<GAINS, { GAINS + 12 }, 2, 3>(cost, sum),
+        (2, _) => least_n_shift::<GAINS, { GAINS + 28 }, 2, 4>(cost, sum),
+        (_, 3) => least_n_shift::<GAINS, { GAINS + 24 }, 4, 3>(cost, sum),
+        _ => least_n_shift::<GAINS, { GAINS + 56 }, 4, 4>(cost, sum),
     }
 }
 
@@ -3397,7 +4369,7 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed >> 16) as f32 / 65536.0 - 0.5
         });
-        let mut g = Granule::new(x, &[1e-9; 22], &[1.0; 22], false, &layout, &tables);
+        let mut g = Granule::new(&x, &[1e-9; 22], &[1.0; 22], false, &layout, &tables);
         g.measure(0.0, None, None);
         assert!(g.search(1e-6, true).distortion.is_infinite());
         let c = g.fit(1e-6, true);
@@ -3411,7 +4383,7 @@ mod tests {
         // a loud pure tone near 1 kHz
         let mut x = [0f32; LINES];
         (x[45], x[46], x[47], x[48]) = (0.1, 1.0, -0.6, 0.05);
-        let mut g = Granule::new(x, &[1e-12; 22], &[1.0; 22], false, &layout, &tables);
+        let mut g = Granule::new(&x, &[1e-12; 22], &[1.0; 22], false, &layout, &tables);
         g.measure(0.0, None, None);
         let b = (0..22).find(|&b| layout.edges[b + 1] > 46).unwrap();
         let peak = g.root[46];
@@ -3451,7 +4423,7 @@ mod tests {
         x[layout.edges[high + 1] + 5] = 0.45;
         let energy = |b: usize| x[layout.edges[b]..layout.edges[b + 1]].iter().map(|v| v * v).sum::<f32>();
         let allowed: [f32; 22] = core::array::from_fn(energy);
-        let g = Granule::new(x, &allowed, &[1.0; 22], false, &layout, &tables);
+        let g = Granule::new(&x, &allowed, &[1.0; 22], false, &layout, &tables);
         assert!(g.airy[high] && !g.airy[low] && !g.airy[high + 1]);
         // with a step of 1 every line rounds to 0
         let lines = &g.abs_x[layout.edges[high]..layout.edges[high + 1]];
@@ -3483,7 +4455,7 @@ mod tests {
                     let v = (seed >> 16) as f32 / 65536.0 - 0.5;
                     v * 0.2 * math::exp(-0.008 * i as f64) as f32
                 });
-                Granule::new(x, &[1e-4; 22], &[1.0; 22], false, &layout, &tables)
+                Granule::new(&x, &[1e-4; 22], &[1.0; 22], false, &layout, &tables)
             })
             .collect();
         let mut gpu_grs = cpu_grs.clone();
@@ -3528,7 +4500,7 @@ mod tests {
                     let v = (seed >> 16) as f32 / 65536.0 - 0.5;
                     v * 0.25 * math::exp(-0.004 * i as f64) as f32
                 });
-                Granule::new(x, &[1e-4; 22], &[1.0; 22], false, &layout, &tables)
+                Granule::new(&x, &[1e-4; 22], &[1.0; 22], false, &layout, &tables)
             })
             .collect();
         let mut ptrs: Vec<&mut Granule> = grs.iter_mut().collect();

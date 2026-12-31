@@ -99,88 +99,59 @@ pub(crate) fn best_from_sums(sums: &[u64; 4], m: u16) -> (u8, u32) {
         0 => (0, 0),
         1 => {
             // candidates: [1, 2, 3, 5, 6]
-            let mut bt = 1u8;
-            let mut bc = (w0 & 0xffff) as u32;
-            let c = ((w0 >> 16) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 2; }
-            let c = ((w0 >> 32) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 3; }
-            let c = (w0 >> 48) as u32;
-            if c < bc { bc = c; bt = 5; }
-            let c = (w1 & 0xffff) as u32;
-            if c < bc { bc = c; bt = 6; }
-            (bt, bc)
+            let mut b = ((w0 & 0xffff) as u32) << 8 | 1;
+            b = b.min((((w0 >> 16) & 0xffff) as u32) << 8 | 2);
+            b = b.min((((w0 >> 32) & 0xffff) as u32) << 8 | 3);
+            b = b.min(((w0 >> 48) as u32) << 8 | 5);
+            b = b.min(((w1 & 0xffff) as u32) << 8 | 6);
+            (b as u8, b >> 8)
         }
         2 => {
             // candidates: [2, 3, 5, 6]
-            let mut bt = 2u8;
-            let mut bc = ((w0 >> 16) & 0xffff) as u32;
-            let c = ((w0 >> 32) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 3; }
-            let c = (w0 >> 48) as u32;
-            if c < bc { bc = c; bt = 5; }
-            let c = (w1 & 0xffff) as u32;
-            if c < bc { bc = c; bt = 6; }
-            (bt, bc)
+            let mut b = (((w0 >> 16) & 0xffff) as u32) << 8 | 2;
+            b = b.min((((w0 >> 32) & 0xffff) as u32) << 8 | 3);
+            b = b.min(((w0 >> 48) as u32) << 8 | 5);
+            b = b.min(((w1 & 0xffff) as u32) << 8 | 6);
+            (b as u8, b >> 8)
         }
         3 => {
             // candidates: [5, 6, 7, 8, 9]
-            let mut bt = 5u8;
-            let mut bc = (w0 >> 48) as u32;
-            let c = (w1 & 0xffff) as u32;
-            if c < bc { bc = c; bt = 6; }
-            let c = ((w1 >> 16) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 7; }
-            let c = ((w1 >> 32) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 8; }
-            let c = (w1 >> 48) as u32;
-            if c < bc { bc = c; bt = 9; }
-            (bt, bc)
+            let mut b = ((w0 >> 48) as u32) << 8 | 5;
+            b = b.min(((w1 & 0xffff) as u32) << 8 | 6);
+            b = b.min((((w1 >> 16) & 0xffff) as u32) << 8 | 7);
+            b = b.min((((w1 >> 32) & 0xffff) as u32) << 8 | 8);
+            b = b.min(((w1 >> 48) as u32) << 8 | 9);
+            (b as u8, b >> 8)
         }
         4..=5 => {
             // candidates: [7, 8, 9, 10, 11, 12]
-            let mut bt = 7u8;
-            let mut bc = ((w1 >> 16) & 0xffff) as u32;
-            let c = ((w1 >> 32) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 8; }
-            let c = (w1 >> 48) as u32;
-            if c < bc { bc = c; bt = 9; }
-            let c = (w2 & 0xffff) as u32;
-            if c < bc { bc = c; bt = 10; }
-            let c = ((w2 >> 16) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 11; }
-            let c = ((w2 >> 32) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 12; }
-            (bt, bc)
+            let mut b = (((w1 >> 16) & 0xffff) as u32) << 8 | 7;
+            b = b.min((((w1 >> 32) & 0xffff) as u32) << 8 | 8);
+            b = b.min(((w1 >> 48) as u32) << 8 | 9);
+            b = b.min(((w2 & 0xffff) as u32) << 8 | 10);
+            b = b.min((((w2 >> 16) & 0xffff) as u32) << 8 | 11);
+            b = b.min((((w2 >> 32) & 0xffff) as u32) << 8 | 12);
+            (b as u8, b >> 8)
         }
         6..=7 => {
             // candidates: [10, 11, 12, 13, 15]
-            let mut bt = 10u8;
-            let mut bc = (w2 & 0xffff) as u32;
-            let c = ((w2 >> 16) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 11; }
-            let c = ((w2 >> 32) & 0xffff) as u32;
-            if c < bc { bc = c; bt = 12; }
-            let c = (w2 >> 48) as u32;
-            if c < bc { bc = c; bt = 13; }
-            let c = (w3 & 0xffff) as u32;
-            if c < bc { bc = c; bt = 15; }
-            (bt, bc)
+            let mut b = ((w2 & 0xffff) as u32) << 8 | 10;
+            b = b.min((((w2 >> 16) & 0xffff) as u32) << 8 | 11);
+            b = b.min((((w2 >> 32) & 0xffff) as u32) << 8 | 12);
+            b = b.min(((w2 >> 48) as u32) << 8 | 13);
+            b = b.min(((w3 & 0xffff) as u32) << 8 | 15);
+            (b as u8, b >> 8)
         }
         8..=15 => {
             // candidates: [13, 15, 16, 24]
-            let mut bt = 13u8;
-            let mut bc = (w2 >> 48) as u32;
-            let c = (w3 & 0xffff) as u32;
-            if c < bc { bc = c; bt = 15; }
+            let mut b = ((w2 >> 48) as u32) << 8 | 13;
+            b = b.min(((w3 & 0xffff) as u32) << 8 | 15);
             let esc = (w3 >> 48) as u32;
-            let t16 = 16u8;
             let c16 = ((w3 >> 16) & 0xffff) as u32 + esc; // LINBITS[16] == 1
-            if c16 < bc { bc = c16; bt = t16; }
-            let t24 = 24u8;
+            b = b.min((c16 << 8) | 16);
             let c24 = ((w3 >> 32) & 0xffff) as u32 + 4 * esc; // LINBITS[24] == 4
-            if c24 < bc { bc = c24; bt = t24; }
-            (bt, bc)
+            b = b.min((c24 << 8) | 24);
+            (b as u8, b >> 8)
         }
         _ => {
             // candidates: [with_linbits(16, m), with_linbits(24, m)]
@@ -201,26 +172,51 @@ pub(crate) fn best_from_sums(sums: &[u64; 4], m: u16) -> (u8, u32) {
 /// where a table for larger values may be cheaper than those that `best_from_sums` tries.
 #[inline(always)]
 fn least_from_sums(sums: &[u64; 4], m: u16) -> u32 {
-    let w0 = sums[0];
-    let w1 = sums[1];
-    let w2 = sums[2];
-    let w3 = sums[3];
-    let min4 = |w: u64| {
-        let a = (w as u16).min((w >> 16) as u16);
-        let b = ((w >> 32) as u16).min((w >> 48) as u16);
-        a.min(b)
-    };
-    let min3_hi = (w3 as u16).min((w3 >> 16) as u16).min((w3 >> 32) as u16);
-    match m {
-        0 => 0,
-        1 => min4(w0).min(min4(w1)).min(min4(w2)).min(min3_hi) as u32,
-        2 => ((w0 >> 16) as u16).min((w0 >> 32) as u16).min((w0 >> 48) as u16).min(min4(w1)).min(min4(w2)).min(min3_hi) as u32,
-        3 => ((w0 >> 48) as u16).min(min4(w1)).min(min4(w2)).min(min3_hi) as u32,
-        4..=5 => ((w1 >> 16) as u16).min((w1 >> 32) as u16).min((w1 >> 48) as u16).min(min4(w2)).min(min3_hi) as u32,
-        6..=7 => min4(w2).min(min3_hi) as u32,
-        8..=14 => ((w2 >> 48) as u16).min(min3_hi) as u32,
-        _ => best_from_sums(sums, m).1,
+    if m == 0 {
+        return 0;
     }
+    if m >= 15 {
+        return best_from_sums(sums, m).1;
+    }
+    // Mask out tables that cannot code `m` with 0xffff per 16-bit lane (lane 15 is always masked out).
+    // Class by m: 1..=14 -> index into 15-entry table.
+    const MASK: [[u64; 4]; 15] = [
+        [0, 0, 0, 0xffff_0000_0000_0000],                                                                 // 0 (unused)
+        [0, 0, 0, 0xffff_0000_0000_0000],                                                                 // 1
+        [0x0000_0000_0000_ffff, 0, 0, 0xffff_0000_0000_0000],                                             // 2
+        [0x0000_ffff_ffff_ffff, 0, 0, 0xffff_0000_0000_0000],                                             // 3
+        [0xffff_ffff_ffff_ffff, 0x0000_0000_0000_ffff, 0, 0xffff_0000_0000_0000],                         // 4
+        [0xffff_ffff_ffff_ffff, 0x0000_0000_0000_ffff, 0, 0xffff_0000_0000_0000],                         // 5
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0, 0xffff_0000_0000_0000],                         // 6
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0, 0xffff_0000_0000_0000],                         // 7
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 8
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 9
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 10
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 11
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 12
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 13
+        [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0x0000_ffff_ffff_ffff, 0xffff_0000_0000_0000],     // 14
+    ];
+    let mk = &MASK[m as usize];
+    let w0 = sums[0] | mk[0];
+    let w1 = sums[1] | mk[1];
+    let w2 = sums[2] | mk[2];
+    let w3 = sums[3] | mk[3];
+    let a = [
+        w0 as u16, (w0 >> 16) as u16, (w0 >> 32) as u16, (w0 >> 48) as u16,
+        w1 as u16, (w1 >> 16) as u16, (w1 >> 32) as u16, (w1 >> 48) as u16,
+    ];
+    let b = [
+        w2 as u16, (w2 >> 16) as u16, (w2 >> 32) as u16, (w2 >> 48) as u16,
+        w3 as u16, (w3 >> 16) as u16, (w3 >> 32) as u16, (w3 >> 48) as u16,
+    ];
+    let mut mn = [0u16; 8];
+    for i in 0..8 {
+        mn[i] = a[i].min(b[i]);
+    }
+    let m0 = mn[0].min(mn[1]).min(mn[2].min(mn[3]));
+    let m1 = mn[4].min(mn[5]).min(mn[6].min(mn[7]));
+    m0.min(m1) as u32
 }
 
 /// Best of the 5 tables for max == 1 (tables 1, 2, 3, 5, 6 = lanes 0..5) directly on `u16` arrays.
@@ -242,34 +238,41 @@ fn best_small_diff(a: &[u16; 16], b: &[u16; 16]) -> (u8, u32) {
 impl Packed {
     #[inline(always)]
     fn sum_all_u16(&self, ix: &[u16]) -> ([u64; 4], u16) {
-        let mut a = [0u64; 4];
-        let mut b = [0u64; 4];
-        let mut max = 0u16;
+        let (mut a0, mut a1) = ([0u64; 2], [0u64; 2]);
+        let (mut b0, mut b1) = ([0u64; 2], [0u64; 2]);
+        let (mut max0, mut max1) = (0u32, 0u32);
         let w4 = &self.w4;
         let chunks = ix.chunks_exact(4);
         for c in chunks.clone() {
-            let (x0, x1, x2, x3) = (c[0], c[1], c[2], c[3]);
-            max = max.max(x0).max(x1).max(x2).max(x3);
+            let (x0, x1, x2, x3) = (c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32);
+            max0 = max0.max(x0.max(x1));
+            max1 = max1.max(x2.max(x3));
             let p0 = ((x0.min(15) as usize) << 4) | (x1.min(15) as usize);
             let p1 = ((x2.min(15) as usize) << 4) | (x3.min(15) as usize);
             let r0 = &w4[p0].0;
             let r1 = &w4[p1].0;
-            for k in 0..4 {
-                a[k] += r0[k];
-                b[k] += r1[k];
-            }
+            a0[0] += r0[0];
+            a0[1] += r0[1];
+            a1[0] += r0[2];
+            a1[1] += r0[3];
+            b0[0] += r1[0];
+            b0[1] += r1[1];
+            b1[0] += r1[2];
+            b1[1] += r1[3];
         }
+        let mut max = max0.max(max1) as u16;
         let rem = chunks.remainder();
         if rem.len() >= 2 {
             let (x0, x1) = (rem[0], rem[1]);
             max = max.max(x0).max(x1);
             let p0 = ((x0.min(15) as usize) << 4) | (x1.min(15) as usize);
             let r0 = &w4[p0].0;
-            for k in 0..4 {
-                a[k] += r0[k];
-            }
+            a0[0] += r0[0];
+            a0[1] += r0[1];
+            a1[0] += r0[2];
+            a1[1] += r0[3];
         }
-        ([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]], max)
+        ([a0[0] + b0[0], a0[1] + b0[1], a1[0] + b1[0], a1[1] + b1[1]], max)
     }
 
     #[inline(always)]
@@ -371,18 +374,38 @@ impl Packed {
 
     /// Bits of a band next to others that use a pair table, or quads if None. Another table where that one does not do.
     pub fn bits_near(&self, ix: &[u16], table: Option<u8>) -> usize {
-        let max = ix.iter().copied().max().unwrap_or(0);
-        match table {
-            Some(t) if can_code(t, max) => self.pair_bits(ix, t),
-            None if max <= 1 => {
-                let mut sum = 0usize;
-                for q in ix.chunks(4) {
-                    let i = q.iter().fold(0usize, |v, &x| (v << 1) | x as usize);
-                    sum += QUAD_LEN[0][i] as usize + i.count_ones() as usize;
-                }
-                sum
+        if let Some(t) = table {
+            let max = ix.iter().copied().max().unwrap_or(0);
+            if can_code(t, max) {
+                self.pair_bits(ix, t)
+            } else {
+                self.best_table_with_max(ix, max).1
             }
-            _ => self.best_table_with_max(ix, max).1,
+        } else {
+            let mut sum = 0usize;
+            let mut or_all = 0u16;
+            let chunks = ix.chunks_exact(4);
+            let rem = chunks.remainder();
+            for q in chunks {
+                let (q0, q1, q2, q3) = (q[0], q[1], q[2], q[3]);
+                or_all |= q0 | q1 | q2 | q3;
+                let i = (((q0 << 3) | (q1 << 2) | (q2 << 1) | q3) & 15) as usize;
+                sum += (self.quad[i] & 0xffff) as usize;
+            }
+            if !rem.is_empty() {
+                let mut i = 0usize;
+                for &x in rem {
+                    or_all |= x;
+                    i = (i << 1) | (x as usize);
+                }
+                sum += (self.quad[i & 15] & 0xffff) as usize;
+            }
+            if or_all <= 1 {
+                sum
+            } else {
+                let max = ix.iter().copied().max().unwrap_or(0);
+                self.best_table_with_max(ix, max).1
+            }
         }
     }
 
@@ -409,15 +432,23 @@ pub fn can_code(table: u8, max: u16) -> bool {
 
 #[inline]
 fn quad_bits_both(ix: &[u16]) -> (usize, usize) {
-    let q0 = &QUAD_LEN[0];
+    const POP4: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+    static Q0_BITS: [u8; 16] = {
+        let mut out = [0u8; 16];
+        let mut i = 0;
+        while i < 16 {
+            out[i] = QUAD_LEN[0][i] + POP4[i];
+            i += 1;
+        }
+        out
+    };
     let mut a = 0usize;
     let mut ones = 0usize;
     let quads = ix.len() / 4;
     for q in ix.chunks_exact(4) {
-        let i = ((q[0] << 3) | (q[1] << 2) | (q[2] << 1) | q[3]) as usize;
-        let c = i.count_ones() as usize;
-        a += q0[i] as usize + c;
-        ones += c;
+        let i = ((q[0] << 3) | (q[1] << 2) | (q[2] << 1) | q[3]) as usize & 15;
+        a += Q0_BITS[i] as usize;
+        ones += POP4[i] as usize;
     }
     (a, quads * 4 + ones)
 }
@@ -513,21 +544,30 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
     if first == end {
         return plan_at(packed, ix, edges, end, end).unwrap();
     }
-    // Start k is at line first + 2 k. Precompute min quad bits and winning quad table bitset.
+    // Start k is at line first + 2 k. Precompute min quad bits (quad_table is recovered once for the winner).
     let n = (end - first) / 2;
     let mut quad_min = [0u16; 290];
-    let mut quad_t1 = [0u64; 5];
     let (mut v, mut next, mut after) = (0usize, 0u32, 0u32);
-    for k in (0..n).rev() {
-        let i = first + 2 * k;
-        v = (v >> 2) | ((ix[i] as usize & 1) << 3) | ((ix[i + 1] as usize & 1) << 2);
-        (next, after) = (if i + 4 > 576 { (NEVER as u32) << 16 | NEVER as u32 } else { after + packed.quad[v] }, next);
+    let tail = &ix[first..end];
+    let pq = &packed.quad;
+    // Peel k = n - 1 (the only step where i + 4 > 576 is possible, when end == 576).
+    let mut k = n;
+    if k > 0 {
+        k -= 1;
+        let p = &tail[2 * k..2 * k + 2];
+        v = ((p[0] as usize & 1) << 3) | ((p[1] as usize & 1) << 2);
+        next = if end == 576 { (NEVER as u32) << 16 | NEVER as u32 } else { pq[v] };
         let q0 = next as u16;
         let q1 = (next >> 16) as u16;
         quad_min[k] = q0.min(q1);
-        if q1 < q0 {
-            quad_t1[k >> 6] |= 1u64 << (k & 63);
-        }
+    }
+    for p in tail[..2 * k].rchunks_exact(2) {
+        k -= 1;
+        v = (v >> 2) | ((p[0] as usize & 1) << 3) | ((p[1] as usize & 1) << 2);
+        (next, after) = (after + pq[v], next);
+        let q0 = next as u16;
+        let q1 = (next >> 16) as u16;
+        quad_min[k] = q0.min(q1);
     }
 
     let (e, most_first): (&[usize], usize) = match edges {
@@ -564,53 +604,44 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
     // the least sum of pairs and quads over its starts (NEVER or more if it has none); its first and last start; the least
     // bits of the quads from starts with nothing but zeros between the lower edge and them, and whether the whole band is such.
     let mut to_edge = [ZERO; 24];
-    let mut to_edge_w = [[0u64; 4]; 24];
     let mut set = [0u16; 24];
     let mut cheapest = [[u16::MAX; 16]; 24];
-    let mut starts = [(0usize, 0usize); 24];
-    let mut zero = [NONE; 24];
+    let mut starts = [(0u16, 0u16); 24];
+    let mut zero = [NEVER; 24];
     let mut empty = [false; 24];
     let mut pairs = ZERO;
     let (mut k, mut count) = (0, 0);
     for c in low..=high {
         to_edge[c] = pairs;
-        to_edge_w[c] = lanes_zero(&pairs);
         set[c] = count;
         let last = (e[c + 1].min(end) - first) / 2;
-        starts[c] = (k + 1, last);
+        starts[c] = ((k + 1) as u16, last as u16);
         let mut here = [u16::MAX; 16];
         if c == low && first > 0 {
-            starts[c].0 = k;
+            starts[c].0 = k as u16;
             here = [quad_min[k]; 16];
         }
         let (before, mut z) = (count, NEVER);
-        let mut all_zero = true;
-        while k < last {
-            let i = first + 2 * k;
-            let p = ((ix[i] << 1) | ix[i + 1]) as usize & 3;
-            if p > 0 {
-                count += 1;
-                all_zero = false;
-            }
-            k += 1;
-            let q = quad_min[k];
-            let row = &packed.small[p].0;
-            for j in 0..16 {
-                let s = pairs[j] + row[j];
-                pairs[j] = s;
-                let v = s + q;
-                if v < here[j] {
-                    here[j] = v;
+        if k < last {
+            let p_slice = &ix[first + 2 * k..first + 2 * last];
+            let q_slice = &quad_min[k + 1..last + 1];
+            for (pair, &q) in p_slice.chunks_exact(2).zip(q_slice) {
+                let p = ((pair[0] << 1) | pair[1]) as usize & 3;
+                count += (p > 0) as u16;
+                let row = &packed.small[p].0;
+                for j in 0..16 {
+                    let s = pairs[j] + row[j];
+                    pairs[j] = s;
+                    let v = s + q;
+                    here[j] = here[j].min(v);
                 }
+                let zcand = if count == before { q } else { NEVER };
+                z = z.min(zcand);
             }
-            if all_zero && q < z {
-                z = q;
-            }
+            k = last;
         }
         cheapest[c] = here;
-        if z < NEVER {
-            zero[c] = z as u32;
-        }
+        zero[c] = z;
         empty[c] = count == before;
         if c < below {
             let t = plus(&lanes(&pairs, &to_edge[c]), &minus(&total, &sums[c]));
@@ -625,14 +656,14 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
     }
     // the same over the bands from `a` to `b`
     let zeros = |a: usize, b: usize| {
-        let mut z = NONE;
+        let mut z = NEVER;
         for c in a..=b {
             z = z.min(zero[c]);
             if !empty[c] {
                 break;
             }
         }
-        z
+        if z < NEVER { z as u32 } else { NONE }
     };
     // a region of zeros and ones alone, from the lower edge of band `a`, with the cheapest of some starts
     let small = |cheapest: &[u16; 16], a: usize, z: u32| {
@@ -648,11 +679,11 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
     let mut last = [(0u8, NONE); 24];
     let mut bound = [NONE; 25];
     let mut run = [u16::MAX; 16];
-    let mut z = NONE;
+    let mut z = NEVER;
     for b in (below.max(2)..=high).rev() {
         lower(&mut run, &cheapest[b]);
-        z = zero[b].min(if empty[b] { z } else { NONE });
-        last[b] = small(&run, b, z);
+        z = zero[b].min(if empty[b] { z } else { NEVER });
+        last[b] = small(&run, b, if z < NEVER { z as u32 } else { NONE });
         bound[b] = bound[b + 1].min(least[b] + last[b].1);
     }
     for c in &cheapest[low..below.max(2).min(high + 1)] {
@@ -662,6 +693,11 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
     for b in (2..below.min(high + 1)).rev() {
         last[b] = best_from_sums(&plus(&minus(&total, &sums[b]), &any), max_from[b]);
         bound[b] = bound[b + 1].min(least[b] + last[b].1);
+    }
+
+    let mut ll = [NONE; 24];
+    for b in 2..=high {
+        ll[b] = least[b] + last[b].1;
     }
 
     // What is best: bits, tables, number of regions, bands of the first two, table of the last, the bands in which the start
@@ -683,14 +719,15 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
             if one + bound[r0 + 1] - floor >= best.0 {
                 continue;
             }
-            let f = best_from_sums(&plus(&total, &to_edge_w[r0]), max_to[below].max((set[r0] > 0) as u16));
+            let f = best_from_sums(&plus(&total, &lanes_zero(&to_edge[r0])), max_to[below].max((set[r0] > 0) as u16));
             firsts[r0] = f;
+            let f_minus_l = f.1 - least[r0];
             for r1 in 1..=8.min(all - r0) {
                 let b = r0 + r1;
                 if b > high {
                     break;
                 }
-                if f.1 + least[b] - least[r0] + last[b].1 >= best.0 {
+                if f_minus_l + ll[b] >= best.0 {
                     continue;
                 }
                 let mid = if set[b] == set[r0] { (0, 0) } else { best_small_diff(&to_edge[b], &to_edge[r0]) };
@@ -706,10 +743,13 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
         }
         let f = best_from_sums(&sums[r0], max_to[r0]);
         firsts[r0] = f;
-        if f.1 + bound[r0 + 1] - least[r0] >= best.0 {
+        let f_minus_l = f.1 - least[r0];
+        if f_minus_l + bound[r0 + 1] >= best.0 {
             continue;
         }
         let mut m = 0u16;
+        let mut rem_sum = [0u64; 4];
+        let mut have_rem = false;
         for r1 in 1..=8.min(all - r0) {
             let b = r0 + r1;
             if b > high {
@@ -717,19 +757,23 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
             }
             m = m.max(max[b - 1]);
             let mid = if b < below {
-                if f.1 + least[b] - least[r0] + last[b].1 >= best.0 {
+                if f_minus_l + ll[b] >= best.0 {
                     continue;
                 }
                 best_from_sums(&minus(&sums[b], &sums[r0]), m)
             } else {
                 // at least what the values above 1 take alone
-                if rest[r0] == 0 {
-                    rest[r0] = best_from_sums(&minus(&total, &sums[r0]), max_from[r0]).1;
+                if !have_rem {
+                    rem_sum = minus(&total, &sums[r0]);
+                    have_rem = true;
                 }
-                if f.1 + rest[r0] + least[b] - floor + last[b].1 >= best.0 {
+                if rest[r0] == 0 {
+                    rest[r0] = best_from_sums(&rem_sum, max_from[r0]).1;
+                }
+                if f.1 + rest[r0] + ll[b] - floor >= best.0 {
                     continue;
                 }
-                best_from_sums(&plus(&minus(&total, &sums[r0]), &to_edge_w[b]), max_from[r0])
+                best_from_sums(&plus(&rem_sum, &lanes_zero(&to_edge[b])), max_from[r0])
             };
             let bits = f.1 + mid.1 + last[b].1;
             if bits < best.0 {
@@ -750,7 +794,7 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
                 continue;
             }
             if firsts[r0].1 == NONE {
-                firsts[r0] = best_from_sums(&plus(&total, &to_edge_w[r0]), max_to[below].max((set[r0] > 0) as u16));
+                firsts[r0] = best_from_sums(&plus(&total, &lanes_zero(&to_edge[r0])), max_to[below].max((set[r0] > 0) as u16));
             }
             let f = firsts[r0];
             if f.1 >= best.0 {
@@ -823,7 +867,7 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
                 }
             }
         }
-        let (k0, k1) = (starts[c].0, if t > 0 { starts[c].1 } else { starts[to].1 });
+        let (k0, k1) = (starts[c].0 as usize, if t > 0 { starts[c].1 as usize } else { starts[to].1 as usize });
         let base = k0 - (c > low || first == 0) as usize;
         let len = &packed.small;
         let (mut sum, mut least) = (to_edge[c][lane] as u32, u32::MAX);
@@ -843,8 +887,12 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
         }
     }
     let big = first + 2 * at;
-    let mut c = Coding { big_values: big / 2, quads: (end - big).div_ceil(4), table, bits: bits as usize, ..Default::default() };
-    c.quad_table = ((quad_t1[at >> 6] >> (at & 63)) & 1) as u8;
+    let quads = (end - big).div_ceil(4);
+    let mut c = Coding { big_values: big / 2, quads, table, bits: bits as usize, ..Default::default() };
+    if quads > 0 {
+        let (q0, q1) = quad_bits_both(&ix[big..big + 4 * quads]);
+        c.quad_table = (q1 < q0) as u8;
+    }
     if big > 0 {
         // as few bands in the regions as will do
         let bands = e.iter().position(|&x| x >= big).unwrap();
@@ -880,6 +928,8 @@ fn plan_every(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> 
 }
 
 /// The cheapest regions and tables for pairs up to line `big` and quads from there to `end`. None if the quads do not fit.
+#[cold]
+#[inline(never)]
 fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>, big: usize, end: usize) -> Option<Coding> {
     let quads = (end - big).div_ceil(4);
     if big + 4 * quads > 576 {
@@ -973,8 +1023,8 @@ fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>, big: u
     Some(c)
 }
 
-/// Write the values. `edges` as for `plan`.
-pub fn write(w: &mut BitWriter, x: &[f32; 576], ix: &[u16], c: &Coding, edges: Option<&[usize; 23]>) {
+/// Write the values. `neg[i]` is `1` if `x[i]` has its sign bit set, `0` otherwise. `edges` as for `plan`.
+pub fn write(w: &mut BitWriter, neg: &[u8; 576], ix: &[u16], c: &Coding, edges: Option<&[usize; 23]>) {
     let big = c.big_values * 2;
     let cuts = match edges {
         Some(e) => {
@@ -983,6 +1033,27 @@ pub fn write(w: &mut BitWriter, x: &[f32; 576], ix: &[u16], c: &Coding, edges: O
         }
         None => [36.min(big), big, big],
     };
+    let (mut acc, mut nbits) = w.state();
+    // Real MP3 granules fit in <= 512 bytes (MAX_BITS = 4095); flush check only fires in synthetic unit tests.
+    let mut buf = [0u8; 520];
+    let mut blen = 0usize;
+    macro_rules! put {
+        ($val:expr, $bits:expr) => {{
+            let b: u32 = $bits;
+            acc = (acc << b) | ($val as u64);
+            nbits += b;
+            let flush = (nbits >= 32) as u32;
+            let shift = nbits - (flush << 5);
+            let word = ((acc >> shift) as u32).to_be_bytes();
+            buf[blen..blen + 4].copy_from_slice(&word);
+            blen += (flush as usize) << 2;
+            nbits = shift;
+            if blen >= 512 {
+                w.bytes.extend_from_slice(&buf[..blen]);
+                blen = 0;
+            }
+        }};
+    }
     let mut i = 0;
     for (r, &cut) in cuts.iter().enumerate() {
         let t = c.table[r] as usize;
@@ -994,82 +1065,66 @@ pub fn write(w: &mut BitWriter, x: &[f32; 576], ix: &[u16], c: &Coding, edges: O
         let codes = &HUFF_CODE[book];
         let lens = &HUFF_LEN[book];
         if t < 16 {
-            while i < cut {
-                let (a, b) = (ix[i], ix[i + 1]);
-                let k = ((a as usize) << 4) | (b as usize);
+            for (pair, sg) in ix[i..cut].chunks_exact(2).zip(neg[i..cut].chunks_exact(2)) {
+                let (a, b) = (pair[0], pair[1]);
+                let k = (((a as usize) << 4) | (b as usize)) & 255;
+                let sa = (a != 0) as u32;
+                let sb = (b != 0) as u32;
                 let mut val = codes[k] as u32;
-                let mut bits = lens[k] as u32;
-                if a > 0 {
-                    val = (val << 1) | (x[i] < 0.0) as u32;
-                    bits += 1;
-                }
-                if b > 0 {
-                    val = (val << 1) | (x[i + 1] < 0.0) as u32;
-                    bits += 1;
-                }
-                w.put(val, bits);
-                i += 2;
+                val = (val << sa) | (sg[0] as u32 & sa);
+                val = (val << sb) | (sg[1] as u32 & sb);
+                put!(val, lens[k] as u32 + sa + sb);
             }
+            i = cut;
         } else {
             let lin = LINBITS[t] as u32;
-            while i < cut {
-                let (a, b) = (ix[i], ix[i + 1]);
-                let k = ((a.min(15) as usize) << 4) | (b.min(15) as usize);
+            for (pair, sg) in ix[i..cut].chunks_exact(2).zip(neg[i..cut].chunks_exact(2)) {
+                let (a, b) = (pair[0], pair[1]);
+                let k = (((a.min(15) as usize) << 4) | (b.min(15) as usize)) & 255;
                 let mut val = codes[k] as u32;
                 let mut bits = lens[k] as u32;
                 if a >= 15 {
                     val = (val << lin) | (a as u32 - 15);
                     bits += lin;
                 }
-                if a > 0 {
-                    val = (val << 1) | (x[i] < 0.0) as u32;
-                    bits += 1;
-                }
-                w.put(val, bits);
+                let sa = (a != 0) as u32;
+                val = (val << sa) | (sg[0] as u32 & sa);
+                bits += sa;
+                put!(val, bits);
                 let mut val2 = 0u32;
                 let mut bits2 = 0u32;
                 if b >= 15 {
                     val2 = b as u32 - 15;
                     bits2 = lin;
                 }
-                if b > 0 {
-                    val2 = (val2 << 1) | (x[i + 1] < 0.0) as u32;
-                    bits2 += 1;
-                }
+                let sb = (b != 0) as u32;
+                val2 = (val2 << sb) | (sg[1] as u32 & sb);
+                bits2 += sb;
                 if bits2 > 0 {
-                    w.put(val2, bits2);
+                    put!(val2, bits2);
                 }
-                i += 2;
             }
+            i = cut;
         }
     }
     let t = c.quad_table as usize;
     let qcodes = &QUAD_CODE[t];
     let qlens = &QUAD_LEN[t];
-    for q in 0..c.quads {
-        let i = big + 4 * q;
-        let v = &ix[i..i + 4];
-        let k = ((v[0] << 3) | (v[1] << 2) | (v[2] << 1) | v[3]) as usize;
+    let qend = big + 4 * c.quads;
+    for (v, sg) in ix[big..qend].chunks_exact(4).zip(neg[big..qend].chunks_exact(4)) {
+        let (v0, v1, v2, v3) = (v[0] as u32, v[1] as u32, v[2] as u32, v[3] as u32);
+        let k = ((v0 << 3) | (v1 << 2) | (v2 << 1) | v3) as usize & 15;
         let mut val = qcodes[k] as u32;
-        let mut bits = qlens[k] as u32;
-        if v[0] > 0 {
-            val = (val << 1) | (x[i] < 0.0) as u32;
-            bits += 1;
-        }
-        if v[1] > 0 {
-            val = (val << 1) | (x[i + 1] < 0.0) as u32;
-            bits += 1;
-        }
-        if v[2] > 0 {
-            val = (val << 1) | (x[i + 2] < 0.0) as u32;
-            bits += 1;
-        }
-        if v[3] > 0 {
-            val = (val << 1) | (x[i + 3] < 0.0) as u32;
-            bits += 1;
-        }
-        w.put(val, bits);
+        val = (val << v0) | (sg[0] as u32 & v0);
+        val = (val << v1) | (sg[1] as u32 & v1);
+        val = (val << v2) | (sg[2] as u32 & v2);
+        val = (val << v3) | (sg[3] as u32 & v3);
+        put!(val, qlens[k] as u32 + v0 + v1 + v2 + v3);
     }
+    if blen > 0 {
+        w.bytes.extend_from_slice(&buf[..blen]);
+    }
+    w.set_state(acc, nbits);
 }
 
 #[cfg(test)]
@@ -1193,8 +1248,9 @@ mod tests {
             assert!(ix[big..].iter().all(|&v| v <= 1) && ix[big + 4 * c.quads..].iter().all(|&v| v == 0));
             assert!(c.table.iter().all(|&t| t != 4 && t != 14 && t < 32) && c.region0 < 16 && c.region1 < 8);
             let x: [f32; 576] = core::array::from_fn(|_| [1.0, -1.0][r.below(2)]);
+            let neg: [u8; 576] = core::array::from_fn(|i| (x[i].to_bits() >> 31) as u8);
             let mut w = BitWriter::default();
-            write(&mut w, &x, &ix, &c, edges);
+            write(&mut w, &neg, &ix, &c, edges);
             assert_eq!(w.len(), c.bits, "case {case}: {c:?}");
             w.align();
             w.put(0, 32);
