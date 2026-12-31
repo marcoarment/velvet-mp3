@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "fmp3"
+name = "velvetmp3"
 version = "0.1.0"
 
 [[package]]
-name = "fmp3-c"
+name = "velvetmp3-c"
 version = "0.1.0"
 dependencies = [
- "fmp3",
+ "velvetmp3",
 ]

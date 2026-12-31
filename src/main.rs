@@ -1,14 +1,14 @@
 mod input;
 
-use fmp3::{Chapter, Encoder, Mode, Settings, Tag, INPUT_RATES};
+use velvet::{Chapter, Encoder, Mode, Settings, Tag, INPUT_RATES};
 use input::{Input, Result, Source};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const HELP: &str = "usage: fmp3 [options] IN [OUT.mp3]
-       fmp3 [options] -o FOLDER IN...
+const HELP: &str = "usage: velvetmp3 [options] IN [OUT.mp3]
+       velvetmp3 [options] -o FOLDER IN...
 
   IN is a WAV, AIFF or FLAC file, or - for standard input. OUT.mp3 may be - for standard output; without it the
   name follows from IN.
@@ -112,7 +112,7 @@ fn create(output: &Path) -> io::Result<(File, Option<Fresh>)> {
         hidden.push(name);
     } else {
         // the longest names leave no room
-        hidden.push(format!("fmp3-{}", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        hidden.push(format!("velvetmp3-{}", COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     }
     hidden.push(format!(".{}.tmp", std::process::id()));
     let temp = to.with_file_name(hidden);
@@ -246,10 +246,10 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             "--version" => {
-                println!("fmp3 {}", env!("CARGO_PKG_VERSION"));
+                println!("Velvet MP3 {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            _ => return Err(format!("unknown option {a}; see fmp3 --help")),
+            _ => return Err(format!("unknown option {a}; see velvetmp3 --help")),
         }
     }
     if let Some(folder) = folder {
@@ -268,7 +268,7 @@ fn run() -> Result<()> {
 /// Encodes files side by side, each with one thread: that is the fastest way.
 fn batch(files: &[PathBuf], folder: &Path, mut o: Options) -> Result<()> {
     if files.is_empty() {
-        return Err("-o FOLDER needs files to encode; see fmp3 --help".into());
+        return Err("-o FOLDER needs files to encode; see velvetmp3 --help".into());
     }
     let inputs: Vec<_> = files.iter().map(|f| identity(f).filter(|_| !is_dash(f))).collect();
     let mut jobs: Vec<(&PathBuf, PathBuf, String)> = Vec::new();
@@ -299,7 +299,7 @@ fn batch(files: &[PathBuf], folder: &Path, mut o: Options) -> Result<()> {
                         Ok(()) if !o.quiet => eprintln!("{}", output.display()),
                         Ok(()) => {}
                         Err(e) => {
-                            eprintln!("fmp3: {e}");
+                            eprintln!("velvetmp3: {e}");
                             failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
@@ -399,7 +399,7 @@ fn encode(input: &Path, output: &Path, o: &Options) -> Result<()> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("{}{e}", if e.starts_with("usage") { "" } else { "fmp3: " });
+        eprintln!("{}{e}", if e.starts_with("usage") { "" } else { "velvetmp3: " });
         std::process::exit(1);
     }
 }

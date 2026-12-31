@@ -1,4 +1,4 @@
-//! The C interface; see include/fmp3.h. All unsafe code of the library is here.
+//! The C interface; see include/velvetmp3.h. All unsafe code of the library is here.
 
 use encoder::{Chapter, Encoder, Error, Mode, Settings, Tag, TagError};
 use std::ffi::{c_char, CStr};
@@ -97,14 +97,14 @@ unsafe fn slice<'a, T>(p: *const T, n: Option<usize>) -> Option<&'a [T]> {
 }
 
 #[no_mangle]
-pub extern "C" fn fmp3_defaults(sample_rate: u32, channels: u32) -> Config {
+pub extern "C" fn velvet_defaults(sample_rate: u32, channels: u32) -> Config {
     Config { sample_rate, channels, mode: 2, kbps: 192, quality: 2.0, threads: 0, live: 0, output_rate: 0 }
 }
 
 /// # Safety
 /// `config` must be null or valid, `status` null or writable.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_new(config: *const Config, status: *mut u32) -> *mut State {
+pub unsafe extern "C" fn velvet_new(config: *const Config, status: *mut u32) -> *mut State {
     let made = guard(Err(INTERNAL_ERROR), || {
         let c = config.as_ref().ok_or(BAD_CALL)?;
         let mode = match c.mode {
@@ -130,9 +130,9 @@ pub unsafe extern "C" fn fmp3_new(config: *const Config, status: *mut u32) -> *m
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`; `left` and `right` must cover `frames` samples.
+/// `e` must be null or come from `velvet_new`; `left` and `right` must cover `frames` samples.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_push(e: *mut State, left: *const f32, right: *const f32, frames: usize) -> u32 {
+pub unsafe extern "C" fn velvet_push(e: *mut State, left: *const f32, right: *const f32, frames: usize) -> u32 {
     let Some(s) = e.as_mut() else { return BAD_CALL };
     if !s.begin() {
         return BAD_CALL;
@@ -146,9 +146,9 @@ pub unsafe extern "C" fn fmp3_push(e: *mut State, left: *const f32, right: *cons
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`; `pcm` must cover `frames` times the channels.
+/// `e` must be null or come from `velvet_new`; `pcm` must cover `frames` times the channels.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_push_interleaved(e: *mut State, pcm: *const f32, frames: usize) -> u32 {
+pub unsafe extern "C" fn velvet_push_interleaved(e: *mut State, pcm: *const f32, frames: usize) -> u32 {
     let Some(s) = e.as_mut() else { return BAD_CALL };
     if !s.begin() {
         return BAD_CALL;
@@ -158,9 +158,9 @@ pub unsafe extern "C" fn fmp3_push_interleaved(e: *mut State, pcm: *const f32, f
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`; `pcm` must cover `frames` times the channels.
+/// `e` must be null or come from `velvet_new`; `pcm` must cover `frames` times the channels.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_push_interleaved_i16(e: *mut State, pcm: *const i16, frames: usize) -> u32 {
+pub unsafe extern "C" fn velvet_push_interleaved_i16(e: *mut State, pcm: *const i16, frames: usize) -> u32 {
     let Some(s) = e.as_mut() else { return BAD_CALL };
     if !s.begin() {
         return BAD_CALL;
@@ -182,9 +182,9 @@ pub unsafe extern "C" fn fmp3_push_interleaved_i16(e: *mut State, pcm: *const i1
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`.
+/// `e` must be null or come from `velvet_new`.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_finish(e: *mut State) -> u32 {
+pub unsafe extern "C" fn velvet_finish(e: *mut State) -> u32 {
     let Some(s) = e.as_mut() else { return BAD_CALL };
     if !s.begin() {
         return BAD_CALL;
@@ -200,51 +200,51 @@ pub unsafe extern "C" fn fmp3_finish(e: *mut State) -> u32 {
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`.
+/// `e` must be null or come from `velvet_new`.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_output(e: *const State) -> *const u8 {
+pub unsafe extern "C" fn velvet_output(e: *const State) -> *const u8 {
     e.as_ref().map_or(std::ptr::null(), |s| s.output.as_ptr())
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`.
+/// `e` must be null or come from `velvet_new`.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_output_size(e: *const State) -> usize {
+pub unsafe extern "C" fn velvet_output_size(e: *const State) -> usize {
     e.as_ref().map_or(0, |s| s.output.len())
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`.
+/// `e` must be null or come from `velvet_new`.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_header(e: *const State) -> *const u8 {
+pub unsafe extern "C" fn velvet_header(e: *const State) -> *const u8 {
     e.as_ref().map_or(std::ptr::null(), |s| s.header.as_ptr())
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`.
+/// `e` must be null or come from `velvet_new`.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_header_size(e: *const State) -> usize {
+pub unsafe extern "C" fn velvet_header_size(e: *const State) -> usize {
     e.as_ref().map_or(0, |s| s.header.len())
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`.
+/// `e` must be null or come from `velvet_new`.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_output_rate(e: *const State) -> u32 {
+pub unsafe extern "C" fn velvet_output_rate(e: *const State) -> u32 {
     e.as_ref().map_or(0, |s| s.rate)
 }
 
 /// # Safety
-/// `e` must be null or come from `fmp3_new`, and not be used again.
+/// `e` must be null or come from `velvet_new`, and not be used again.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_free(e: *mut State) {
+pub unsafe extern "C" fn velvet_free(e: *mut State) {
     if !e.is_null() {
         guard((), || drop(Box::from_raw(e)));
     }
 }
 
 #[no_mangle]
-pub extern "C" fn fmp3_error_text(status: u32) -> *const c_char {
+pub extern "C" fn velvet_error_text(status: u32) -> *const c_char {
     let text: &'static [u8] = match status {
         OK => b"no error\0",
         BAD_CHANNELS => b"one or two channels are needed\0",
@@ -279,29 +279,29 @@ unsafe fn string(p: *const c_char) -> Option<String> {
 }
 
 #[no_mangle]
-pub extern "C" fn fmp3_tag_new() -> *mut TagState {
+pub extern "C" fn velvet_tag_new() -> *mut TagState {
     guard(std::ptr::null_mut(), || Box::into_raw(Box::new(TagState { tag: Tag::new(), bytes: Vec::new() })))
 }
 
 /// # Safety
-/// `t` must be null or come from `fmp3_tag_new`; `name` and `text` must be null or end with a zero.
+/// `t` must be null or come from `velvet_tag_new`; `name` and `text` must be null or end with a zero.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_tag_text(t: *mut TagState, name: *const c_char, text: *const c_char) -> u32 {
+pub unsafe extern "C" fn velvet_tag_text(t: *mut TagState, name: *const c_char, text: *const c_char) -> u32 {
     with_tag(t, |t| Some(t.tag.text(&string(name)?, &string(text)?)))
 }
 
 /// # Safety
-/// `t` must be null or come from `fmp3_tag_new`; `image` must cover `size` bytes.
+/// `t` must be null or come from `velvet_tag_new`; `image` must cover `size` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_tag_cover(t: *mut TagState, image: *const u8, size: usize) -> u32 {
+pub unsafe extern "C" fn velvet_tag_cover(t: *mut TagState, image: *const u8, size: usize) -> u32 {
     with_tag(t, |t| Some(t.tag.cover(slice(image, Some(size))?)))
 }
 
 /// # Safety
-/// `t` must be null or come from `fmp3_tag_new`; `title` and `link` must be null or end with a zero; `image` must
+/// `t` must be null or come from `velvet_tag_new`; `title` and `link` must be null or end with a zero; `image` must
 /// be null or cover `size` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_tag_chapter(t: *mut TagState, start_ms: u32, title: *const c_char, link: *const c_char, image: *const u8, size: usize) -> u32 {
+pub unsafe extern "C" fn velvet_tag_chapter(t: *mut TagState, start_ms: u32, title: *const c_char, link: *const c_char, image: *const u8, size: usize) -> u32 {
     with_tag(t, |t| {
         let image = if image.is_null() { None } else { Some(slice(image, Some(size))?.to_vec()) };
         Some(t.tag.chapter(Chapter { start_ms, title: string(title)?, link: string(link), image }))
@@ -309,9 +309,9 @@ pub unsafe extern "C" fn fmp3_tag_chapter(t: *mut TagState, start_ms: u32, title
 }
 
 /// # Safety
-/// `t` must be null or come from `fmp3_tag_new`; `size` must be null or writable.
+/// `t` must be null or come from `velvet_tag_new`; `size` must be null or writable.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_tag_bytes(t: *mut TagState, duration_ms: u32, size: *mut usize) -> *const u8 {
+pub unsafe extern "C" fn velvet_tag_bytes(t: *mut TagState, duration_ms: u32, size: *mut usize) -> *const u8 {
     let code = with_tag(t, |t| {
         t.bytes.clear();
         Some(t.tag.bytes(duration_ms).map(|b| t.bytes = b))
@@ -324,9 +324,9 @@ pub unsafe extern "C" fn fmp3_tag_bytes(t: *mut TagState, duration_ms: u32, size
 }
 
 /// # Safety
-/// `t` must be null or come from `fmp3_tag_new`, and not be used again.
+/// `t` must be null or come from `velvet_tag_new`, and not be used again.
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_tag_free(t: *mut TagState) {
+pub unsafe extern "C" fn velvet_tag_free(t: *mut TagState) {
     if !t.is_null() {
         guard((), || drop(Box::from_raw(t)));
     }
@@ -335,15 +335,15 @@ pub unsafe extern "C" fn fmp3_tag_free(t: *mut TagState) {
 /// Memory for callers without an allocator of their own, as in a browser. Multiples of 8 bytes. Null after a panic.
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
-pub extern "C" fn fmp3_alloc(bytes: usize) -> *mut u64 {
+pub extern "C" fn velvet_alloc(bytes: usize) -> *mut u64 {
     guard(std::ptr::null_mut(), || Box::into_raw(vec![0u64; bytes.div_ceil(8)].into_boxed_slice()).cast())
 }
 
 /// # Safety
-/// `p` must be null or come from `fmp3_alloc` with the same size.
+/// `p` must be null or come from `velvet_alloc` with the same size.
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
-pub unsafe extern "C" fn fmp3_dealloc(p: *mut u64, bytes: usize) {
+pub unsafe extern "C" fn velvet_dealloc(p: *mut u64, bytes: usize) {
     if !p.is_null() {
         guard((), || drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, bytes.div_ceil(8)))));
     }

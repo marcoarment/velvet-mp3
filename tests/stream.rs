@@ -1,4 +1,4 @@
-use fmp3::{encode, Encoder, Error, Mode, Settings};
+use velvet::{encode, Encoder, Error, Mode, Settings};
 
 fn music(samples: usize, channels: usize) -> Vec<Vec<f32>> {
     let mut seed = 1u32;
@@ -81,8 +81,8 @@ fn any_length_gives_whole_frames_that_cover_it() {
                 let (mp3, stats) = encode(&music(samples, channels), 32000, &Settings { mode, threads: 1, live: false, output_rate: None }).unwrap();
                 let f = frames(&mp3);
                 assert_eq!(f.len(), stats.frames + 1);
-                assert!(stats.frames * 1152 > samples + fmp3::DELAY);
-                assert!((stats.frames - 1) * 1152 <= samples + fmp3::DELAY + 1);
+                assert!(stats.frames * 1152 > samples + velvet::DELAY);
+                assert!((stats.frames - 1) * 1152 <= samples + velvet::DELAY + 1);
             }
         }
     }
@@ -125,7 +125,7 @@ fn silence_does_not_pay_for_a_burst() {
         let (mp3, stats) = encode(&pcm, 44100, &s).unwrap();
         let frames = frames(&mp3);
         // from the frame that the sound starts in, and the first five seconds of that
-        let first = 1 + (silence + fmp3::DELAY) / 1152;
+        let first = 1 + (silence + velvet::DELAY) / 1152;
         let rate = |f: &[(usize, usize)]| f.iter().map(|f| f.1).sum::<usize>() as f64 * 8.0 * 44.1 / 1152.0 / f.len() as f64;
         let (all, start, before) = (rate(&frames[first..]), rate(&frames[first..first + 190]), rate(&frames[1..first - 1]));
         assert!(before < 32.0, "{kbps} kbps: {before} in silence");
@@ -140,7 +140,7 @@ fn silence_does_not_pay_for_a_burst() {
 
 #[test]
 fn every_input_rate_works() {
-    for rate in fmp3::INPUT_RATES {
+    for rate in velvet::INPUT_RATES {
         for (kbps, channels) in [(320, 2), (48, 1)] {
             let pcm = music(rate as usize, channels);
             let s = Settings { mode: Mode::Cbr(kbps), threads: 1, live: false, output_rate: None };
@@ -148,7 +148,7 @@ fn every_input_rate_works() {
             let out = e.sample_rate();
             assert!(![32000, 44100, 48000].contains(&rate) || out == rate);
             let (_, stats) = encode(&pcm, rate, &s).unwrap();
-            assert_eq!(stats.frames, (out as usize + fmp3::DELAY + 1).div_ceil(1152));
+            assert_eq!(stats.frames, (out as usize + velvet::DELAY + 1).div_ceil(1152));
         }
         let kept = Settings { mode: Mode::Cbr(32), threads: 1, live: false, output_rate: Some(48000) };
         assert_eq!(Encoder::new(rate, 1, &kept).unwrap().sample_rate(), 48000);

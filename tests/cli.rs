@@ -8,7 +8,7 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("fmp3-cli-{}-{name}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("velvetmp3-cli-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Folder(path)
@@ -33,7 +33,7 @@ impl Folder {
     }
 
     fn run_to<S: AsRef<std::ffi::OsStr>>(&self, args: &[S], out: Stdio) -> (i32, Vec<u8>, String) {
-        let run = Command::new(env!("CARGO_BIN_EXE_fmp3")).args(["-t", "1"]).args(args).current_dir(&self.0).stdin(Stdio::null()).stdout(out).stderr(Stdio::piped()).output().unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_velvetmp3")).args(["-t", "1"]).args(args).current_dir(&self.0).stdin(Stdio::null()).stdout(out).stderr(Stdio::piped()).output().unwrap();
         let said = String::from_utf8_lossy(&run.stderr).into_owned();
         assert!(!said.contains("panicked"), "{said}");
         (run.status.code().unwrap_or(-1), run.stdout, said)
@@ -66,6 +66,17 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn help_and_version() {
+    let dir = Folder::new("help");
+    let (code, help, _) = dir.run(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(help.starts_with(b"usage: velvetmp3 "));
+    let (code, version, _) = dir.run(&["--version"]);
+    assert_eq!(code, 0);
+    assert_eq!(version, concat!("Velvet MP3 ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
 }
 
 fn tone(n: usize) -> impl Iterator<Item = i16> {
@@ -249,7 +260,7 @@ fn arguments_need_not_be_text() {
     for option in ["--cover", "--chapters"] {
         let (code, _, said) = f.run(&[OsStr::new(option), odd, x]);
         assert_eq!(code, 1);
-        assert!(said.starts_with("fmp3: caf"), "{said}");
+        assert!(said.starts_with("velvetmp3: caf"), "{said}");
     }
     assert!(!f.path("x.mp3").exists());
     // not every disk takes such a name

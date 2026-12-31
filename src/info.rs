@@ -182,9 +182,9 @@ impl Info<'_> {
 
 /// Name of the encoder, nine bytes. FFmpeg, and so Chrome, cuts the padding only if the name starts with "LAME",
 /// "Lavf" or "Lavc", and CoreAudio does not for the last two.
-const NAME: &[u8; 9] = b"LAME/fmp3";
-/// For whoever looks into the file; goes into the unused rest of the frame when it fits.
-const NOTE: &[u8] = b"fmp3:LAME-compatible";
+const NAME: &[u8; 9] = b"LAME/VMP3";
+/// Full name for readers of the file. Its length also determines the size of the Xing frame.
+const NOTE: &[u8; 20] = b"Velvet MP3: LAME tag";
 
 #[cfg(test)]
 mod tests {

@@ -1312,7 +1312,7 @@ impl Encoder {
         let input_rate = sample_rate;
         let sample_rate = s.output_rate.unwrap_or_else(|| output_rate(input_rate, channels, kbps, vbr));
         let rate = RATES.iter().position(|&r| r == sample_rate).ok_or(Error::SampleRate)?;
-        let model = Model::new(rate, sample_rate as f32, channels, kbps);
+        let model = Model::new(rate, sample_rate as f32, channels, kbps, matches!(s.mode, Mode::Abr(_)));
         let tables = Tables::new(kbps, channels, sample_rate as f32, vbr);
         let base = match s.mode {
             Mode::Cbr(_) | Mode::Abr(_) => tables.base,
@@ -2525,6 +2525,7 @@ mod tests {
 
     #[test]
     fn threads_give_results_in_order_and_pass_panics_on() {
+        extern crate std; // The test harness can catch panics even when the library uses no_std.
         use super::parallel;
         for threads in [1, 2, 3, 64, 100_000] {
             assert!(parallel(1000, threads, |i| i * i).into_iter().eq((0..1000).map(|i| i * i)), "{threads}");

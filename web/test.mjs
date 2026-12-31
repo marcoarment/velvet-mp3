@@ -1,13 +1,13 @@
-// node test.mjs FMP3.wasm IN.wav OUT.mp3 MODE VALUE: encodes a WAV file, to compare with the native encoder.
+// node test.mjs velvetmp3.wasm IN.wav OUT.mp3 MODE VALUE: encodes a WAV file, to compare with the native encoder.
 // Reads 16 and 24 bits and 32-bit floats, one or two channels.
 import fs from "node:fs";
-import { load } from "./fmp3.js";
+import { load } from "./velvetmp3.js";
 const [wasm, input, output, mode, value] = process.argv.slice(2);
 const fail = (why) => {
   console.error(why);
   process.exit(1);
 };
-if (value === undefined) fail("usage: node test.mjs FMP3.wasm IN.wav OUT.mp3 cbr|abr|vbr VALUE");
+if (value === undefined) fail("usage: node test.mjs velvetmp3.wasm IN.wav OUT.mp3 cbr|abr|vbr VALUE");
 const d = fs.readFileSync(input);
 const id = (p) => d.toString("latin1", p, p + 4);
 if (d.length < 12 || id(0) !== "RIFF" || id(8) !== "WAVE") fail(`${input}: not a WAV file`);

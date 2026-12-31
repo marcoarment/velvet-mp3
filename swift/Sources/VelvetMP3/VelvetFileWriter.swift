@@ -5,14 +5,14 @@ import AVFAudio
 #endif
 
 /// Writes an MP3 file. The file is complete only after `close()`; after an error it is yours to delete.
-public final class MP3FileWriter {
-    private let encoder: MP3Encoder
+public final class VelvetFileWriter {
+    private let encoder: VelvetEncoder
     private let file: FileHandle
-    private let tag: MP3Tag
+    private let tag: VelvetTag
     /// Samples per channel so far.
     private var frames = 0
 
-    public init(url: URL, encoder: MP3Encoder, tag: MP3Tag = MP3Tag()) throws {
+    public init(url: URL, encoder: VelvetEncoder, tag: VelvetTag = VelvetTag()) throws {
         self.tag = tag
         guard FileManager.default.createFile(atPath: url.path, contents: try tag.data(duration: 0)) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
@@ -57,28 +57,28 @@ public final class MP3FileWriter {
     }
 
     /// Encodes an audio file that the system can read. It must have one or two channels and a sample rate that
-    /// `MP3Encoder` takes; anything else throws before a file is made. Stops when the task is cancelled.
+    /// `VelvetEncoder` takes; anything else throws before a file is made. Stops when the task is cancelled.
     ///
     /// The MP3 is written beside the destination under another name and moved there at the end. So after an error or
     /// a cancellation there is no new file, and a file that was at the destination before is still whole.
-    /// The destination must not be the source: that throws `MP3Encoder.Failure.sameFile`.
+    /// The destination must not be the source: that throws `VelvetEncoder.Failure.sameFile`.
     /// - Parameters:
     ///   - mono: Mix two channels down to one.
     ///   - progress: Gets values up to 1.
     public static func convert(
-        _ source: URL, to destination: URL, mode: MP3Encoder.Mode = .quality(2), mono: Bool = false, threads: Int = 0, outputRate: Int? = nil,
-        tag: MP3Tag = MP3Tag(), progress: (Double) -> Void = { _ in }
+        _ source: URL, to destination: URL, mode: VelvetEncoder.Mode = .quality(2), mono: Bool = false, threads: Int = 0, outputRate: Int? = nil,
+        tag: VelvetTag = VelvetTag(), progress: (Double) -> Void = { _ in }
     ) throws {
         // a link is followed, as writing to it would
         let destination = destination.resolvingSymlinksInPath()
-        guard !same(source, destination) else { throw MP3Encoder.Failure.sameFile }
+        guard !same(source, destination) else { throw VelvetEncoder.Failure.sameFile }
         let audio = try AVAudioFile(forReading: source)
         let format = audio.processingFormat
         let mix = mono && format.channelCount == 2
-        let encoder = try MP3Encoder(
+        let encoder = try VelvetEncoder(
             sampleRate: Int(format.sampleRate), channels: mix ? 1 : Int(format.channelCount), mode: mode, threads: threads, outputRate: outputRate)
         let unfinished = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).part")
-        let writer = try MP3FileWriter(url: unfinished, encoder: encoder, tag: tag)
+        let writer = try VelvetFileWriter(url: unfinished, encoder: encoder, tag: tag)
         do {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1 << 18) else { throw CocoaError(.fileReadUnknown) }
             while audio.framePosition < audio.length {

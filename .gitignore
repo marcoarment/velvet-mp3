@@ -1,6 +1,6 @@
 target/
 .DS_Store
-swift/CFMP3.xcframework
+swift/CVelvetMP3.xcframework
 .build
 .swiftpm
-web/fmp3.html
+web/velvetmp3.html

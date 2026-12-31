@@ -1,4 +1,4 @@
-// Encodes in the background. The page puts fmp3.js in front of this.
+// Encodes in the background. The page puts velvetmp3.js in front of this.
 let codec;
 onmessage = async ({ data: { id, wasm, pcm, settings } }) => {
   try {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fmp3</title>
+<title>Velvet MP3</title>
 <style>
 :root { color-scheme: light dark; --ink: light-dark(#1c1b19, #eceae4); --soft: light-dark(#6a675f, #9d998f); --line: light-dark(#dcd8ce, #3a3833);
   --paper: light-dark(#faf8f3, #191816); --card: light-dark(#fff, #22211e); --accent: light-dark(#a33c12, #f0915f); }
@@ -32,7 +32,7 @@ a { color: var(--accent); }
 </head>
 <body>
 <main>
-<h1>fmp3</h1>
+<h1>Velvet MP3</h1>
 <p>An MP3 encoder that runs in this page. Your audio stays on your computer.</p>
 
 <label id="drop" class="row" style="justify-content:center"><input type="file" id="file" accept="audio/*,.wav,.flac,.m4a,.aif,.aiff">
@@ -335,7 +335,7 @@ $("encode").onclick = () => {
     result(url, link, `, ${(d.mp3.length / 1e6).toFixed(2)} MB, ${(d.mp3.length * 8 / seconds / 1000).toFixed(0)} kbps, ${(seconds / d.seconds).toFixed(0)}× real time`);
     if (from === source) {
       const label = mode === "vbr" ? `V${value}` : mode === "abr" ? `~${value} kbps` : `${value} kbps`;
-      await add(`fmp3 ${label}`, await audio.decodeAudioData(d.mp3.buffer.slice(0)), "fmp3");
+      await add(`Velvet MP3 ${label}`, await audio.decodeAudioData(d.mp3.buffer.slice(0)), "velvetmp3");
     }
   };
 };

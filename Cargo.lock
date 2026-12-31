@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "fmp3"
+name = "velvetmp3"
 version = "0.1.0"

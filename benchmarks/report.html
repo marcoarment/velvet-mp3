@@ -1,0 +1,1243 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Velvet MP3 · Encoder comparison</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --ink: #191c26;
+        --dim: #606777;
+        --line: #dce0e6;
+        --faint: #f5f6f9;
+        --surface: #fff;
+        --velvet: #c52254;
+        --flame: #bf6507;
+        --lame: #60697c;
+        --opus: #1168c2;
+        --opus_vbr: #008372;
+        --heaac: #8644bf;
+        --tint: #fff1f5;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #f2f3f7;
+          --dim: #a9b1c2;
+          --line: #393f4c;
+          --faint: #222630;
+          --surface: #161921;
+          --velvet: #ff789d;
+          --flame: #ffa43d;
+          --lame: #b7bfd0;
+          --opus: #62b3ff;
+          --opus_vbr: #56d8bc;
+          --heaac: #cf9bff;
+          --tint: #3a2130;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--surface);
+        color: var(--ink);
+        font:
+          15px/1.48 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+        font-variant-numeric: tabular-nums;
+      }
+      main {
+        max-width: 1170px;
+        margin: auto;
+        padding: 34px clamp(14px, 4%, 48px) 50px;
+      }
+      header,
+      .row,
+      .controls,
+      .legend,
+      .choice,
+      summary,
+      .plotTitle {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 9px;
+      }
+      header,
+      .row,
+      .plotTitle {
+        justify-content: space-between;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(25px, 4vw, 36px);
+        line-height: 1.2;
+        letter-spacing: -0.045em;
+      }
+      h2 {
+        font-size: 20px;
+        letter-spacing: -0.025em;
+      }
+      h3 {
+        font-size: 15px;
+        letter-spacing: -0.01em;
+      }
+      header {
+        padding-bottom: 22px;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        display: flex;
+        gap: 12px;
+        align-items: center;
+      }
+      .brand svg {
+        color: var(--velvet);
+        width: 41px;
+      }
+      .sub,
+      p,
+      label,
+      small,
+      footer {
+        color: var(--dim);
+        font-size: 13px;
+      }
+      p {
+        max-width: 88ch;
+        margin: 6px 0 12px;
+      }
+      button,
+      select {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--surface);
+        color: var(--ink);
+        padding: 7px 10px;
+        min-height: 34px;
+        cursor: pointer;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 550;
+        max-width: 100%;
+      }
+      button:hover,
+      select:hover {
+        border-color: var(--dim);
+      }
+      :focus-visible {
+        outline: 2px solid var(--opus);
+        outline-offset: 2px;
+      }
+      .choice {
+        gap: 2px;
+        padding: 3px;
+        background: var(--faint);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+      }
+      .choice button {
+        background: transparent;
+        border-color: transparent;
+        color: var(--dim);
+      }
+      .choice button[aria-pressed="true"] {
+        background: var(--surface);
+        border-color: var(--line);
+        color: var(--ink);
+        box-shadow: 0 1px 3px #0001;
+      }
+      .controls {
+        margin: 20px 0 12px;
+        justify-content: space-between;
+      }
+      label {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        max-width: 100%;
+      }
+      .legend {
+        gap: 4px 17px;
+        margin: 12px 0 8px;
+      }
+      .legend button {
+        border: 0;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 2px 0;
+        min-height: 28px;
+      }
+      .legend button[aria-pressed="false"] {
+        opacity: 0.48;
+        text-decoration: line-through;
+      }
+      .key {
+        color: var(--c);
+        display: inline-block;
+        vertical-align: middle;
+        margin-right: 5px;
+        width: 20px;
+        border-top: 3px solid;
+        position: relative;
+      }
+      .key:after {
+        content: "";
+        position: absolute;
+        border-radius: 50%;
+        background: currentColor;
+        width: 7px;
+        height: 7px;
+        top: -5px;
+        left: 7px;
+      }
+      .key.dash {
+        border-top-style: dashed;
+      }
+      section,
+      details,
+      footer {
+        margin-top: 22px;
+        border-top: 1px solid var(--line);
+        padding-top: 18px;
+        min-width: 0;
+      }
+      #lead {
+        padding-top: 8px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 24px;
+      }
+      .plotTitle {
+        margin-bottom: 6px;
+        gap: 5px;
+      }
+      .plot {
+        position: relative;
+        min-width: 0;
+      }
+      .plot svg {
+        display: block;
+        width: 100%;
+        touch-action: pan-y;
+        overflow: visible;
+      }
+      .plot text {
+        font-size: 11px;
+        fill: var(--dim);
+      }
+      .tip {
+        position: absolute;
+        z-index: 3;
+        pointer-events: none;
+        min-width: 155px;
+        max-width: 95%;
+        padding: 9px 12px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        box-shadow: 0 4px 16px #0002;
+        font-size: 12px;
+      }
+      .tip div {
+        display: flex;
+        gap: 16px;
+        justify-content: space-between;
+        white-space: nowrap;
+      }
+      .tip b {
+        color: var(--ink);
+      }
+      .scroll {
+        overflow: auto;
+        margin-top: 10px;
+      }
+      table {
+        width: 100%;
+        border-collapse: separate;
+        border-spacing: 0;
+        font-size: 13px;
+        text-align: right;
+        white-space: nowrap;
+      }
+      th,
+      td {
+        padding: 9px 10px;
+        border-bottom: 1px solid var(--line);
+      }
+      th {
+        color: var(--dim);
+        font-size: 12px;
+        font-weight: 550;
+      }
+      th:first-child,
+      td:first-child {
+        text-align: left;
+        position: sticky;
+        left: 0;
+        background: var(--surface);
+        z-index: 1;
+      }
+      td:first-child {
+        font-weight: 600;
+      }
+      tr.focus td {
+        background: var(--tint);
+      }
+      td:first-child .key {
+        margin-right: 9px;
+      }
+      tbody tr:hover td {
+        background: var(--faint);
+      }
+      summary {
+        cursor: pointer;
+        font-weight: 650;
+        gap: 8px;
+        list-style: none;
+      }
+      summary:before {
+        content: "+";
+        font-size: 18px;
+        color: var(--velvet);
+      }
+      details[open] summary:before {
+        content: "−";
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      details .row {
+        margin: 12px 0 6px;
+      }
+      details p {
+        margin-top: 10px;
+      }
+      a {
+        color: var(--velvet);
+      }
+      .tag {
+        font-size: 12px;
+        color: var(--dim);
+        font-weight: 500;
+      }
+      #guide {
+        margin: 12px 0 0;
+      }
+      #summary {
+        margin-top: 12px;
+        padding: 12px 14px;
+        border-left: 3px solid var(--velvet);
+        background: var(--faint);
+        max-width: none;
+        color: var(--ink);
+      }
+      #primary {
+        font-size: 16px;
+        padding: 5px 25px 5px 8px;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 740px) {
+        .grid {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 20px;
+        }
+        main {
+          padding-top: 19px;
+        }
+        .legend {
+          gap: 3px 13px;
+        }
+        header {
+          padding-bottom: 14px;
+        }
+        .controls {
+          margin-top: 13px;
+        }
+        .brand svg {
+          width: 31px;
+        }
+        th,
+        td {
+          padding: 8px 7px;
+        }
+        .row {
+          gap: 7px;
+        }
+        #primary {
+          font-size: 14px;
+        }
+        .choice button {
+          padding: 6px 9px;
+        }
+        .plotTitle small {
+          font-size: 12px;
+        }
+      }
+      @media (max-width: 440px) {
+        .choice {
+          width: 100%;
+          flex-wrap: nowrap;
+        }
+        .choice button {
+          flex: 1;
+          white-space: nowrap;
+        }
+        .legend button {
+          font-size: 12px;
+        }
+        h2 {
+          font-size: 18px;
+        }
+        .brand {
+          gap: 8px;
+        }
+        .key {
+          width: 16px;
+        }
+        .key:after {
+          left: 5px;
+        }
+        #primary {
+          max-width: 100%;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <svg viewBox="0 0 44 44" aria-hidden="true">
+            <path
+              d="M3 19V25 M9 11V30 M15 6V36 M21 15V40 M27 9V32 M33 14V26 M39 19V23"
+              stroke="currentColor"
+              stroke-width="4"
+              stroke-linecap="round"
+            />
+          </svg>
+          <div>
+            <h1>Velvet MP3</h1>
+            <div class="sub">Encoder quality comparison</div>
+          </div>
+        </div>
+        <div id="count" class="sub"></div>
+      </header>
+      <noscript>Enable JavaScript to explore these measurements, or open benchmarks/means.csv.</noscript>
+      <div class="controls">
+        <div class="choice" id="tabs">
+          <button data-mode="cbr">Constant bitrate</button><button data-mode="vbr">Music · VBR</button>
+        </div>
+        <div class="row">
+          <label
+            >Clips
+            <select id="group"></select></label
+          ><label
+            >Range
+            <select id="range"></select
+          ></label>
+        </div>
+      </div>
+      <div class="legend" id="legend" aria-label="Toggle encoders"></div>
+      <div id="lead">
+        <div class="row">
+          <select id="primary" aria-label="Main graph metric"></select
+          ><small id="direction"></small>
+        </div>
+        <p id="explain"></p>
+        <div class="plot" id="hero"></div>
+        <div class="row">
+          <small id="axis"></small><small>Hover, tap or use arrow keys to inspect points.</small>
+        </div>
+      </div>
+      <section>
+        <div class="row">
+          <h2 id="tableTitle"></h2>
+          <label id="picker"></label>
+        </div>
+        <p id="guide"></p>
+        <div class="scroll" id="comparison"></div>
+        <p id="summary"></p>
+      </section>
+      <section id="budgets" hidden>
+        <div class="row">
+          <h2>Quality per byte</h2>
+          <small>ViSQOL points above 1 per decimal MB</small>
+        </div>
+        <p>
+          Each row compares a shared LAME storage budget. Select a preset to see actual bytes and quality
+          above. Smaller files can earn more points per MB even as fidelity falls.
+        </p>
+        <div id="efficiency" class="scroll"></div>
+      </section>
+      <section>
+        <div class="row">
+          <h2>Quality measures</h2>
+          <small>Each clip has equal weight.</small>
+        </div>
+        <div class="grid" id="plots" style="margin-top: 17px"></div>
+      </section>
+      <details id="settings" open>
+        <summary>All measured settings</summary>
+        <div class="row">
+          <label
+            >Sort by
+            <select id="sort">
+              <option value="codec">Encoder</option>
+              <option value="kbps">Actual bitrate</option>
+              <option value="visqol">ViSQOL</option>
+              <option value="cdpam">CDPAM</option>
+              <option value="zimt">Zimtohrli</option>
+            </select></label
+          ><button id="save">Download filtered CSV</button>
+        </div>
+        <div id="all" class="scroll" style="max-height: 445px"></div>
+      </details>
+      <details id="individual">
+        <summary>Individual clips against LAME</summary>
+        <div class="row">
+          <label
+            >Encoder
+            <select id="against"></select></label
+          ><label
+            >Measure
+            <select id="clipMetric"></select
+          ></label>
+        </div>
+        <p id="paired"></p>
+        <div class="scroll" id="individualTable"></div>
+      </details>
+      <details>
+        <summary>How to read the graphs</summary>
+        <p>
+          <b>Constant bitrate.</b> The 24 FLAME excerpts include eight each of speech, music and speech over
+          music. All three MP3 encoders keep the input sample rate. LAME 4.1 beta 1 and FLAME use joint stereo
+          and quality 2. HE-AAC uses Apple Core Audio’s CBR mode through 80 kbps. Opus (VBR) uses the same
+          unconstrained variable bitrate settings as in FLAME’s tests.
+        </p>
+        <p>
+          <b>Music.</b> The separate 32-clip set contains 20 album excerpts, six live performances and six
+          known problem passages. MP3 V0 is the highest integer quality setting. Opus uses unconstrained VBR
+          at complexity 10. Points mark measured encodes. The connecting lines are guides. The vertical guide
+          follows the selected LAME budget. A horizontal dotted line marks LAME V0 on the music graphs.
+        </p>
+        <p>
+          <b>Size matching.</b> We selected fractional Velvet and Opus settings using only total bytes across
+          the full music set. Filtering by music type can break the size match. File bitrate includes headers,
+          padding and container overhead. At 15 seconds per file this overhead matters more than on complete
+          tracks.
+        </p>
+        <p>
+          <b>Quality per byte.</b> Points per decimal MB = (mean ViSQOL − 1) × 1,000,000 / mean bytes. The
+          index divides that result by LAME V0’s for the same group and multiplies by 100. The 1–5 prediction
+          scale has no natural ratio interpretation. Small files often lead this index even when they score
+          lower. Use the matched comparisons to judge similar sizes.
+        </p>
+        <p>
+          <b>LAME equivalent.</b> For each group we fit monotone curves to LAME’s CBR means for ViSQOL, CDPAM,
+          log-spectral distance and magnitude noise-to-mask ratio. We invert each curve in log bitrate and
+          take the median, limiting estimates to 32–320 kbps. A ≤ or ≥ marks a clipped middle estimate. LAME
+          is the identity line. Zimtohrli is a separate check.
+        </p>
+        <p>
+          <b>Scoring.</b> We aligned decoded audio by correlation, fitted one stereo gain and scored the
+          interior 11.5–12 seconds. ViSQOL uses the audio model at 48 kHz. CDPAM and Zimtohrli distances are
+          multiplied by 1,000. Spectral measures use active Bark bands. Prediction differences near the top of
+          a scale may be inaudible. There was no listening panel.
+        </p>
+      </details>
+      <footer>
+        Measured on agent2 · 30 December 2026 · Objective predictions only. All charts and data work offline.
+      </footer>
+    </main>
+    <script>
+      "use strict";
+      const data = REPORT_DATA;
+      const $ = (id) => document.getElementById(id);
+      const clips = data.clips.map((row) => Object.fromEntries(data.keys.map((k, i) => [k, row[i]])));
+      const names = {
+        velvet: "Velvet MP3",
+        lame: "LAME",
+        flame: "FLAME",
+        opus: "Opus",
+        heaac: "HE-AAC",
+        opus_vbr: "Opus (VBR)",
+      };
+      const groups = {
+        cbr: { all: "Balanced", speech: "Speech", music: "Music", mixed: "Mixed" },
+        vbr: { all: "All music", album: "Albums", live: "Live", problem: "Stress cases" },
+      };
+      const measures = {
+        equiv: [
+          "LAME equivalent",
+          1,
+          "kbps",
+          true,
+          "The LAME bitrate estimated to match four quality measures. The estimate is limited to 32–320 kbps. Click a point to change the comparison below.",
+        ],
+        visqol: [
+          "ViSQOL Audio",
+          3,
+          "MOS-LQO",
+          true,
+          "Predicted listening quality on a 1–5 scale. Small differences near the top may be inaudible.",
+        ],
+        points_mb: [
+          "Quality per MB",
+          2,
+          "points/MB",
+          true,
+          "ViSQOL points above 1 per million encoded bytes. This favors smaller files. Check absolute quality alongside it.",
+        ],
+        vs_v0_pct: [
+          "Efficiency vs LAME V0",
+          1,
+          "%",
+          true,
+          "Quality per MB relative to LAME V0 at 100%. This storage index cannot measure perceived quality as a percentage.",
+        ],
+        cdpam: [
+          "CDPAM",
+          2,
+          "× 1,000",
+          false,
+          "Learned perceptual distance from the source, averaged over four-second windows.",
+        ],
+        zimt: [
+          "Zimtohrli",
+          3,
+          "× 1,000",
+          false,
+          "Perceptual distance from the source, averaged over both channels.",
+        ],
+        lsd: [
+          "Log-spectral distance",
+          2,
+          "dB",
+          false,
+          "RMS level error across active, audible Bark bands up to 20 kHz.",
+        ],
+        mag_nmr: [
+          "Magnitude noise-to-mask ratio",
+          2,
+          "dB",
+          false,
+          "Magnitude error relative to an estimate of masking. More negative values indicate less noise.",
+        ],
+        lsd_mid: ["Midrange error", 2, "dB", false, "Log-spectral distance between 1 and 5 kHz."],
+        lsd_hi: ["Treble error", 2, "dB", false, "Log-spectral distance between 5 and 20 kHz."],
+        hole_8_16: [
+          "Treble dropouts",
+          2,
+          "%",
+          false,
+          "Share of eligible 8–16 kHz cells attenuated by more than 6 dB.",
+        ],
+        kbps: [
+          "File bitrate",
+          1,
+          "kbps",
+          null,
+          "Complete encoded file size divided by untrimmed input duration, including metadata and container overhead.",
+        ],
+      };
+      const opt = (v, t) => new Option(t, v);
+      function options(el, entries, selected) {
+        el.replaceChildren(...entries.map(([v, t]) => opt(v, t)));
+        if ([...el.options].some((o) => o.value === String(selected))) el.value = selected;
+      }
+      const fmt = (v, n = 1) =>
+        v == null ? "—" : v.toLocaleString("en-US", { minimumFractionDigits: n, maximumFractionDigits: n });
+      const signed = (v, n) => (v > 0 ? "+" : "") + fmt(v, n);
+      const better = (k) =>
+        measures[k][3] === null ? "" : measures[k][3] ? "Higher is better" : "Lower is better";
+      const mark = (c) =>
+        '<span class="key ' +
+        (["lame", "opus_vbr"].includes(c) ? "dash" : "") +
+        '" style="--c:var(--' +
+        c +
+        ')"></span>';
+      const value = (r, k) =>
+        (k === "equiv" ? { "<": "≤", ">": "≥" }[r.bound] || "" : "") + fmt(r[k], measures[k][1]);
+      let music, group, budget, series, visible, points, selected, disabled, view, rowsForCSV;
+      const preset = (r) => (music && r.codec !== "opus" ? "V" + r.setting : r.setting + " kbps");
+      const match = (c, b) => (!music || c === "lame" ? b : data.matches[b][c === "velvet" ? 0 : 1]);
+      const axisValue = (r) => (music ? r.kbps : r.setting);
+      const label = (c) => names[c];
+      function changeMode(vbr) {
+        music = vbr;
+        disabled = new Set();
+        series = music ? ["velvet", "lame", "opus"] : ["velvet", "lame", "flame", "heaac", "opus_vbr"];
+        budget = music ? 0 : 64;
+        $("sort").value = "codec";
+        for (const button of $("tabs").children)
+          button.setAttribute("aria-pressed", button.dataset.mode === (music ? "vbr" : "cbr"));
+        options($("group"), Object.entries(groups[music ? "vbr" : "cbr"]));
+        options(
+          $("range"),
+          music
+            ? [
+                ["all", "All rates"],
+                ["high", "High · ≥160 kbps"],
+              ]
+            : [
+                ["all", "32–320 kbps"],
+                ["low", "32–96 kbps"],
+              ],
+        );
+        options(
+          $("primary"),
+          Object.entries(measures)
+            .filter(([k]) =>
+              music ? !["equiv", "kbps"].includes(k) : !["points_mb", "vs_v0_pct"].includes(k),
+            )
+            .map(([k, m]) => [k, m[0]]),
+          music ? "visqol" : "equiv",
+        );
+        $("picker").innerHTML = (music ? "Match LAME" : "Target") + ' <select id="budget"></select>';
+        $("budget").onchange = () => {
+          budget = +$("budget").value;
+          render();
+        };
+        $("tableTitle").textContent = music ? "Size-matched music" : "At the selected bitrate";
+        $("axis").textContent = music
+          ? "Actual file bitrate · kbps"
+          : "Target bitrate · kbps · logarithmic scale";
+        render();
+      }
+      function render() {
+        const suite = music ? "vbr" : "cbr";
+        group = $("group").value;
+        const rows = data.means.filter((r) => r.suite === suite && r.group === group);
+        const subset = clips.filter((r) => r.suite === suite && (group === "all" || r.group === group));
+        const range = $("range").value;
+        view = rows.filter((r) => range === "all" || (music ? r.kbps >= 160 : r.setting <= 96));
+        const budgets = view
+          .filter((r) => r.codec === "lame" && (!music || data.matches[r.setting]))
+          .map((r) => r.setting);
+        if (!budgets.includes(budget)) budget = budgets[0];
+        options(
+          $("budget"),
+          budgets.map((b) => [b, music ? "V" + b : b + " kbps"]),
+          budget,
+        );
+        $("count").textContent =
+          rows[0].clips +
+          " clips · " +
+          subset.length.toLocaleString("en-US") +
+          " encodes · " +
+          (music ? "Music VBR" : "CBR comparison");
+        $("legend").innerHTML = series
+          .map(
+            (c) =>
+              '<button data-code="' +
+              c +
+              '" aria-pressed="' +
+              !disabled.has(c) +
+              '">' +
+              mark(c) +
+              label(c) +
+              "</button>",
+          )
+          .join("");
+        visible = series.filter((c) => !disabled.has(c));
+        points = view.filter((r) => visible.includes(r.codec));
+        selected = series
+          .map((c) => rows.find((r) => r.codec === c && r.setting === match(c, budget)))
+          .filter(Boolean);
+        $("guide").textContent = music
+          ? group === "all"
+            ? "Fractional settings match total bytes across all 32 clips to within 0.04%."
+            : "Settings were matched on all 32 clips. This subset can have different sizes."
+          : "The MP3 encoders preserve the source sample rate. HE-AAC ends at 80 kbps. Opus (VBR) can vary its bitrate with the audio.";
+        drawCharts();
+        renderTables(subset);
+      }
+      function drawCharts() {
+        const k = $("primary").value;
+        $("direction").textContent = [measures[k][2], better(k)].filter(Boolean).join(" · ");
+        $("explain").textContent = measures[k][4];
+        plot($("hero"), k, 315);
+        const more = music
+          ? ["visqol", "points_mb", "zimt", "cdpam", "lsd", "mag_nmr", "lsd_hi"]
+          : ["equiv", "visqol", "cdpam", "zimt", "lsd", "mag_nmr", "kbps"];
+        const keys = more.filter((x) => x !== k).slice(0, 6);
+        $("plots").innerHTML = keys
+          .map(
+            (m) =>
+              '<div><div class="plotTitle"><h3>' +
+              measures[m][0] +
+              "</h3><small>" +
+              [measures[m][2], better(m)].filter(Boolean).join(" · ") +
+              '</small></div><div class="plot" id="plot-' +
+              m +
+              '"></div></div>',
+          )
+          .join("");
+        keys.forEach((m) => plot($("plot-" + m), m, 217));
+      }
+      function plot(host, k, height) {
+        const w = host.clientWidth;
+        const list = points.filter((r) => r[k] != null);
+        if (!list.length) {
+          host.textContent = "No points in this range. Enable another encoder or expand the range.";
+          return;
+        }
+        const rates = view.map(axisValue);
+        const logs = !music;
+        const short = $("range").value !== "all";
+        const left = 48,
+          right = w - 16,
+          top = 16,
+          bottom = height - 30;
+        const xmin = music ? Math.floor(Math.min(...rates) / 10) * 10 : 32;
+        const xmax = music ? Math.ceil(Math.max(...rates) / 10) * 10 : short ? 96 : 320;
+        const scale = (x) => (logs ? Math.log(x) : x);
+        const x = (xv) => left + ((right - left) * (scale(xv) - scale(xmin))) / (scale(xmax) - scale(xmin));
+        let low = Math.min(...list.map((r) => r[k])),
+          high = Math.max(...list.map((r) => r[k]));
+        const span = high - low || Math.max(0.1, Math.abs(high) * 0.1);
+        const raw = span / (height > 250 ? 6 : 4),
+          base = 10 ** Math.floor(Math.log10(raw));
+        const step = [1, 2, 2.5, 5, 10].find((d) => d * base >= raw) * base;
+        low = Math.floor(low / step) * step;
+        high = Math.ceil(high / step) * step;
+        if (high === low) high += step;
+        if (k === "visqol") high = Math.min(high, 5);
+        const y = (v) => bottom - ((bottom - top) * (v - low)) / (high - low);
+        const precision = Math.max(
+          0,
+          Math.ceil(-Math.log10(step)) + (Math.abs(step / base - 2.5) < 1e-8 ? 1 : 0),
+        );
+        let html =
+          '<svg tabindex="0" role="img" aria-label="' +
+          measures[k][0] +
+          " by " +
+          (music ? "actual" : "target") +
+          " bitrate. " +
+          better(k) +
+          '. Use arrow keys for values." viewBox="0 0 ' +
+          w +
+          " " +
+          height +
+          '" height="' +
+          height +
+          '">';
+        for (let i = 0; i <= Math.round((high - low) / step); i++) {
+          const v = low + i * step,
+            py = y(v);
+          html +=
+            '<path stroke="var(--line)" d="M' +
+            left +
+            " " +
+            py +
+            "H" +
+            right +
+            '"/><text text-anchor="end" x="' +
+            (left - 8) +
+            '" y="' +
+            (py + 4) +
+            '">' +
+            fmt(Math.abs(v) < 1e-10 ? 0 : v, precision) +
+            "</text>";
+        }
+        let xticks = [];
+        if (music) {
+          const dx =
+            [10, 20, 25, 40, 50, 80, 100].find((d) => (d * (right - left)) / (xmax - xmin) > 39) || 100;
+          for (let v = Math.ceil(xmin / dx) * dx; v <= xmax; v += dx) xticks.push(v);
+        } else {
+          const ticks = [...new Set(rates)].sort((a, b) => a - b);
+          for (const v of ticks)
+            if (v === xmax || ((!xticks.length || x(v) - x(xticks.at(-1)) > 31) && x(xmax) - x(v) > 31))
+              xticks.push(v);
+        }
+        for (const v of xticks)
+          html += '<text text-anchor="middle" x="' + x(v) + '" y="' + (bottom + 19) + '">' + v + "</text>";
+        const anchor = selected.find((r) => r.codec === "lame");
+        const ax = x(axisValue(anchor));
+        html +=
+          '<path stroke="var(--dim)" opacity=".6" stroke-dasharray="3 4" d="M' +
+          ax +
+          " " +
+          top +
+          "V" +
+          bottom +
+          '"/>';
+        if (music) {
+          const reference = view.find((r) => r.codec === "lame" && r.setting === 0);
+          if (reference && reference[k] != null && reference[k] >= low && reference[k] <= high) {
+            const py = y(reference[k]);
+            html +=
+              '<path stroke="var(--lame)" opacity=".75" stroke-dasharray="2 4" d="M' +
+              left +
+              " " +
+              py +
+              "H" +
+              right +
+              '"/>';
+            if (host.id === "hero")
+              html +=
+                '<text text-anchor="start" x="' +
+                (left + 5) +
+                '" y="' +
+                (py < top + 16 ? py + 14 : py - 6) +
+                '" style="paint-order:stroke;stroke:var(--surface);stroke-width:4px">LAME V0</text>';
+          }
+        }
+        const drawn = [];
+        for (const c of visible.slice().reverse()) {
+          const line = list.filter((r) => r.codec === c).sort((a, b) => axisValue(a) - axisValue(b));
+          if (!line.length) continue;
+          const coords = line.map((r) => ({ r, px: x(axisValue(r)), py: y(r[k]) }));
+          drawn.push(...coords);
+          const color = "var(--" + c + ")",
+            dash = c === "lame" ? "6 4" : c === "opus_vbr" ? "3 3" : "";
+          html +=
+            '<polyline fill="none" stroke="' +
+            color +
+            '" stroke-width="' +
+            (c === "velvet" ? 2.8 : 1.9) +
+            '" stroke-dasharray="' +
+            dash +
+            '" stroke-linejoin="round" points="' +
+            coords.map((p) => p.px + "," + p.py).join(" ") +
+            '"/>';
+          for (const { r, px, py } of coords) {
+            const active = selected.includes(r);
+            html +=
+              '<circle cx="' +
+              px +
+              '" cy="' +
+              py +
+              '" r="' +
+              (active ? 4.5 : c === "velvet" ? 3 : 2.1) +
+              '" fill="' +
+              color +
+              '" stroke="var(--surface)" stroke-width="' +
+              (active ? 1.6 : 0.6) +
+              '"/>';
+          }
+        }
+        host.innerHTML =
+          html +
+          '<path class="cursor" stroke="var(--dim)" opacity=".5" visibility="hidden" d="M0 ' +
+          top +
+          "V" +
+          bottom +
+          '"/></svg><div class="tip" hidden></div>';
+        const svg = host.firstChild,
+          tip = host.lastChild,
+          cursor = svg.querySelector(".cursor");
+        drawn.sort((a, b) => a.px - b.px);
+        const stops = music ? drawn : drawn.filter((p, i) => !i || p.px !== drawn[i - 1].px);
+        let index = 0;
+        function show(i) {
+          index = Math.max(0, Math.min(i, stops.length - 1));
+          const p = stops[index];
+          const selectedRows = music ? [p.r] : list.filter((r) => r.setting === p.r.setting);
+          tip.innerHTML =
+            "<b>" +
+            (music ? preset(p.r) + " · " + fmt(p.r.kbps) + " actual" : p.r.setting + " kbps") +
+            "</b>" +
+            selectedRows
+              .map(
+                (r) =>
+                  '<div><span style="color:var(--' +
+                  r.codec +
+                  ')">' +
+                  label(r.codec) +
+                  "</span><b>" +
+                  value(r, k) +
+                  "</b></div>",
+              )
+              .join("");
+          tip.hidden = false;
+          tip.style.left =
+            Math.max(
+              0,
+              Math.min(
+                w - tip.offsetWidth,
+                p.px + 12 + tip.offsetWidth > w ? p.px - 12 - tip.offsetWidth : p.px + 12,
+              ),
+            ) + "px";
+          tip.style.top = Math.max(2, Math.min(bottom - tip.offsetHeight, p.py - 16)) + "px";
+          cursor.setAttribute("visibility", "visible");
+          cursor.setAttribute("transform", "translate(" + p.px + " 0)");
+        }
+        function hide() {
+          tip.hidden = true;
+          cursor.setAttribute("visibility", "hidden");
+        }
+        function locate(event) {
+          const rect = svg.getBoundingClientRect();
+          const distance = (p) =>
+            Math.hypot(p.px - (event.clientX - rect.left), music ? p.py - (event.clientY - rect.top) : 0);
+          show(stops.reduce((best, p, i) => (distance(p) < distance(stops[best]) ? i : best), 0));
+        }
+        svg.onpointermove = locate;
+        svg.onpointerdown = (e) => {
+          svg.focus({ preventScroll: true });
+          locate(e);
+        };
+        svg.onpointerleave = (e) => {
+          if (e.pointerType !== "touch") hide();
+        };
+        svg.onblur = hide;
+        svg.onclick = () => {
+          if (!music && stops[index].r.setting !== budget) {
+            budget = stops[index].r.setting;
+            render();
+          }
+        };
+        svg.onfocus = () => show(index);
+        svg.onkeydown = (e) => {
+          if (e.key === "Escape") hide();
+          if (e.key === "Enter" && !music) {
+            svg.onclick();
+            $("budget").focus({ preventScroll: true });
+          }
+          if (["ArrowLeft", "ArrowRight"].includes(e.key)) {
+            e.preventDefault();
+            show(index + (e.key === "ArrowLeft" ? -1 : 1));
+          }
+        };
+      }
+      function table(id, headers, rows, highlight = () => false) {
+        $(id).innerHTML =
+          "<table><thead><tr>" +
+          headers.map((h) => '<th scope="col">' + h + "</th>").join("") +
+          "</tr></thead><tbody>" +
+          rows
+            .map(
+              (cells, i) =>
+                '<tr class="' +
+                (highlight(i) ? "focus" : "") +
+                '">' +
+                cells.map((s) => "<td>" + s + "</td>").join("") +
+                "</tr>",
+            )
+            .join("") +
+          "</tbody></table>";
+      }
+      function scoresTable(id, rows, expanded) {
+        const metrics = music
+          ? ["visqol", "points_mb", "vs_v0_pct", "cdpam", "zimt", "lsd", "mag_nmr"]
+          : ["equiv", "visqol", "cdpam", "zimt", "lsd", "mag_nmr"];
+        if (expanded) metrics.push("lsd_mid", "lsd_hi", "hole_8_16");
+        const title = {
+          equiv: "LAME kbps ↑",
+          visqol: "ViSQOL ↑",
+          points_mb: "Pts/MB ↑",
+          vs_v0_pct: "V0 index ↑",
+          cdpam: "CDPAM ↓",
+          zimt: "Zimtohrli ↓",
+          lsd: "LSD ↓",
+          mag_nmr: "NMR ↓",
+          lsd_mid: "Mid ↓",
+          lsd_hi: "High ↓",
+          hole_8_16: "Drops % ↓",
+        };
+        table(
+          id,
+          ["Encoder", "Setting", "Actual kbps", "Mean bytes", ...metrics.map((k) => title[k])],
+          rows.map((r) => [
+            mark(r.codec) + label(r.codec),
+            preset(r),
+            fmt(r.kbps),
+            fmt(r.bytes, 0),
+            ...metrics.map((k) => value(r, k)),
+          ]),
+          (i) => (expanded ? selected.includes(rows[i]) : rows[i].codec === "velvet"),
+        );
+      }
+      function renderTables(subset) {
+        scoresTable("comparison", selected, false);
+        const v = selected.find((r) => r.codec === "velvet"),
+          l = selected.find((r) => r.codec === "lame");
+        $("summary").textContent = music
+          ? "Velvet " +
+            preset(v) +
+            " vs LAME " +
+            preset(l) +
+            " · " +
+            signed(100 * (v.bytes / l.bytes - 1), 2) +
+            "% bytes, " +
+            signed(v.visqol - l.visqol, 3) +
+            " ViSQOL, " +
+            signed(v.cdpam - l.cdpam, 2) +
+            " CDPAM. Points/MB uses ViSQOL above 1. LAME V0 sets the index to 100."
+          : "At " +
+            budget +
+            " kbps, Velvet scores " +
+            value(v, "visqol") +
+            " on ViSQOL and " +
+            value(v, "cdpam") +
+            " on CDPAM. Its four-metric LAME equivalent is " +
+            value(v, "equiv") +
+            " kbps.";
+        $("budgets").hidden = !music;
+        if (music) {
+          const byBudget = Object.keys(data.matches).map(Number);
+          const candidates = data.means.filter((r) => r.suite === "vbr" && r.group === group);
+          const at = (b, c) => candidates.find((r) => r.codec === c && r.setting === match(c, b));
+          const cells = byBudget.map((b) => [
+            '<button data-budget="' + b + '" aria-pressed="' + (b === budget) + '">V' + b + "</button>",
+            fmt(at(b, "lame").kbps),
+            ...series.map((c) => '<b style="color:var(--' + c + ')">' + fmt(at(b, c).points_mb, 3) + "</b>"),
+            signed(100 * (at(b, "velvet").points_mb / at(b, "lame").points_mb - 1), 2) + "%",
+            signed(100 * (at(b, "velvet").points_mb / at(b, "opus").points_mb - 1), 2) + "%",
+          ]);
+          table(
+            "efficiency",
+            ["Budget", "LAME kbps", ...series.map(label), "Velvet vs LAME", "Velvet vs Opus"],
+            cells,
+            (i) => byBudget[i] === budget,
+          );
+          $("efficiency").onclick = (e) => {
+            const target = e.target.closest("button");
+            if (!target) return;
+            budget = +target.dataset.budget;
+            if (![...$("budget").options].some((o) => +o.value === budget)) $("range").value = "all";
+            render();
+            $("tableTitle").scrollIntoView({ block: "start" });
+            $("budget").focus({ preventScroll: true });
+          };
+        }
+        options(
+          $("against"),
+          selected.filter((r) => r.codec !== "lame").map((r) => [r.codec, label(r.codec)]),
+          $("against").value,
+        );
+        options(
+          $("clipMetric"),
+          ["visqol", "cdpam", "zimt", "lsd", "mag_nmr", "lsd_mid", "lsd_hi", "hole_8_16"].map((k) => [
+            k,
+            measures[k][0],
+          ]),
+          $("clipMetric").value,
+        );
+        function paired() {
+          const c = $("against").value,
+            k = $("clipMetric").value,
+            sign = measures[k][3] ? 1 : -1;
+          const baseline = new Map(
+            subset.filter((r) => r.codec === "lame" && r.setting === budget).map((r) => [r.clip, r]),
+          );
+          const pairs = subset
+            .filter(
+              (r) =>
+                r.codec === c &&
+                r.setting === match(c, budget) &&
+                r[k] != null &&
+                baseline.get(r.clip)[k] != null,
+            )
+            .map((r) => {
+              const ref = baseline.get(r.clip);
+              return { r, ref, delta: sign * (r[k] - ref[k]) };
+            })
+            .sort((a, b) => a.delta - b.delta);
+          const wins = pairs.filter((p) => p.delta > 0).length,
+            ties = pairs.filter((p) => p.delta === 0).length;
+          $("paired").textContent =
+            label(c) +
+            " " +
+            preset(selected.find((r) => r.codec === c)) +
+            " vs LAME " +
+            preset(l) +
+            " · " +
+            wins +
+            " wins, " +
+            (pairs.length - wins - ties) +
+            " losses, " +
+            ties +
+            " ties. Positive differences favor " +
+            label(c) +
+            ".";
+          table(
+            "individualTable",
+            ["Clip", label(c), "LAME", "Advantage", "Bytes vs LAME"],
+            pairs.map(({ r, ref, delta }) => [
+              r.clip,
+              value(r, k),
+              value(ref, k),
+              signed(delta, 4),
+              signed(100 * (r.bytes / ref.bytes - 1), 1) + "%",
+            ]),
+          );
+        }
+        $("against").onchange = $("clipMetric").onchange = paired;
+        paired();
+        function all() {
+          const k = $("sort").value;
+          rowsForCSV = points
+            .slice()
+            .sort((a, b) =>
+              k === "codec"
+                ? series.indexOf(a.codec) - series.indexOf(b.codec) || a.setting - b.setting
+                : (k === "visqol" ? -1 : 1) * (a[k] - b[k]),
+            );
+          scoresTable("all", rowsForCSV, true);
+        }
+        $("sort").onchange = all;
+        all();
+      }
+      $("save").onclick = () => {
+        if (!rowsForCSV.length) return;
+        const cols = Object.keys(rowsForCSV[0]);
+        const csv = [cols, ...rowsForCSV.map((r) => cols.map((k) => r[k]))]
+          .map((row) => row.join(","))
+          .join("\n");
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+        link.download = "velvet-" + (music ? "vbr" : "cbr") + "-" + group + ".csv";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      };
+      $("legend").onclick = (e) => {
+        const c = e.target.closest("button")?.dataset.code;
+        if (!c) return;
+        if (disabled.has(c)) disabled.delete(c);
+        else if (visible.length > 1) disabled.add(c);
+        render();
+        $("legend")
+          .querySelector('[data-code="' + c + '"]')
+          .focus({ preventScroll: true });
+      };
+      $("group").onchange = $("range").onchange = render;
+      $("primary").onchange = drawCharts;
+      for (const b of $("tabs").children)
+        b.onclick = () => {
+          const next = b.dataset.mode === "vbr";
+          if (music === next) return;
+          changeMode(next);
+          try {
+            history.replaceState(null, "", next ? "#music" : "#cbr");
+          } catch {}
+        };
+      changeMode(location.hash === "#music");
+      let lastWidth = $("hero").clientWidth;
+      new ResizeObserver(() => {
+        const w = $("hero").clientWidth;
+        if (w !== lastWidth) {
+          lastWidth = w;
+          drawCharts();
+        }
+      }).observe($("hero"));
+    </script>
+  </body>
+</html>

@@ -46,6 +46,7 @@ pub struct Granule {
 pub struct Model {
     p: Params,
     stereo: bool,
+    pulse_protection: f32,
     long: Analyzer,
     short: Analyzer,
     /// Partition of the short analysis nearest to each long one.
@@ -81,7 +82,7 @@ fn sensitivity(f: f32) -> f32 {
 
 impl Model {
     /// `rate`: index of the sample rate; `kbps`: bitrate of all channels.
-    pub fn new(rate: usize, hz: f32, channels: usize, kbps: f32) -> Self {
+    pub fn new(rate: usize, hz: f32, channels: usize, kbps: f32, abr: bool) -> Self {
         let p = Params::default();
         // bits per sample, against those of 128 kbps in stereo at 44.1 kHz
         let p = p.at((kbps * 1000.0 / (channels as f32 * hz * 1.45)).p_log2());
@@ -110,7 +111,11 @@ impl Model {
         let bin = hz / LONG as f32;
         // a sine at full scale has a power of 32768^2 in the peak bin and half of that again beside it
         let loud_weight = (0..=LONG / 2).map(|k| sensitivity(k as f32 * bin) / (1.5 * 32768.0 * 32768.0)).collect();
-        Model { stereo: channels == 2, long, short, long_to_short, unmask, side_trim, loud_weight, p }
+        // A tighter threshold can starve quieter bands at low rates and perturb ABR allocation.
+        // Fade in only as the nominal budget approaches 128 kbps stereo at 44.1 kHz.
+        let bits = kbps * 1000.0 / (channels as f32 * hz);
+        let pulse_protection = if abr { 0.0 } else { ((bits - 1.25) / 0.20).clamp(0.0, 1.0) };
+        Model { stereo: channels == 2, pulse_protection, long, short, long_to_short, unmask, side_trim, loud_weight, p }
     }
 
     /// Channels to analyse: L, or L, R, M and S.
@@ -192,7 +197,12 @@ impl Model {
         let (post, pre) = (db(-self.p.short_post), db(-self.p.short_pre));
         let mut m = [[0f32; MAX_SHORT_PARTS]; CHANNELS];
         let mut held = [0f32; MAX_SHORT_PARTS];
+        let (depth, rise) = if self.pulse_protection > 0.0 { pulse_gaps(l, r) } else { (0.0, [0.0; 3]) };
+        let depth = depth * self.pulse_protection;
+        let strength = self.p.short_strength + 0.06 * depth;
         for w in 0..3 {
+            // Reduce the noise budget by at most 2.88 dB at a steep onset following a gap.
+            let factor = if depth > 0.0 && rise[w] > 0.0 { db(-0.12 * depth * rise[w]) } else { 1.0 };
             // Recompute short power directly from `l, r` (LONG_REACH = 1024 covers centre +- 448).
             self.short.power_into(l, r, LONG_REACH.0 + 192 * w - 192, &mut scratch.fft, &mut scratch.power_short);
             for ch in 0..active {
@@ -216,7 +226,7 @@ impl Model {
                     let mj = own.max(held[j] * post).max(next[j] * pre);
                     // its noise reaches into the windows beside it, where less may be allowed
                     let least = last[j].max(held[j] * post * post).min(next[j].max(own * post));
-                    m[ch][j] = mj * fast_exp2(self.p.short_strength * fast_log2((least / mj.max(1e-12)).clamp(1e-4, 1.0)));
+                    m[ch][j] = factor * mj * fast_exp2(strength * fast_log2((least / mj.max(1e-12)).clamp(1e-4, 1.0)));
                 }
             }
             if self.stereo {
@@ -378,6 +388,37 @@ fn stereo<const N: usize>(m: &mut [[f32; N]; CHANNELS], unmask: &[f32], side_tri
     }
 }
 
+/// Depth of a dip surrounded by louder sound, and rises into the three short windows.
+/// Only used for short blocks. Nine hops fit inside the existing long analysis buffer.
+fn pulse_gaps(l: &[f32], r: Option<&[f32]>) -> (f32, [f32; 3]) {
+    let mut energy = [1e-7f32; 9];
+    for x in [Some(l), r].into_iter().flatten() {
+        for (w, e) in energy.iter_mut().enumerate() {
+            // First differences downweight sustained bass. Pool the two channels.
+            // Each 128-sample slice is centred 12 samples after its short window centre.
+            let from = LONG_REACH.0 - 4 * 192 + 192 * w + 12 - 64;
+            let mut sum = [0.0; 4];
+            for i in (from..from + 128).step_by(4) {
+                for j in 0..4 {
+                    let d = x[i + j] - x[i + j - 1];
+                    sum[j] += d * d;
+                }
+            }
+            *e += sum.iter().sum::<f32>();
+        }
+    }
+    // A lone onset from silence is not a gap. The quieter of the two peaks limits protection.
+    let mut deepest = 1.0f32;
+    for i in 1..8 {
+        let before = energy[..i].iter().copied().fold(0.0f32, f32::max);
+        let after = energy[i + 1..].iter().copied().fold(0.0f32, f32::max);
+        deepest = deepest.max(before.min(after) / energy[i]);
+    }
+    let depth = ((fast_log2(deepest) * 3.0103 - 14.0) / 12.0).clamp(0.0, 1.0);
+    let rise = core::array::from_fn(|w| (fast_log2(energy[w + 3] / energy[w + 2]) * 3.0103 - 10.0).clamp(0.0, 24.0));
+    (depth, rise)
+}
+
 /// Is there a sudden rise in the granule around `centre`? Input `x` is unit-scale `[-1, 1]`.
 fn attack(x: &[f32], centre: usize, p: &Params) -> bool {
     const BLOCKS: usize = GRANULE / STEP;
@@ -419,9 +460,41 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    #[test]
+    fn pulse_protection_follows_the_budget_per_channel() {
+        let amount = |channels, rate, abr| Model::new(0, 44100.0, channels, rate, abr).pulse_protection;
+        assert_eq!(amount(2, 96.0, false), 0.0);
+        let middle = amount(2, 112.0, false);
+        assert!(middle > 0.0 && middle < 1.0);
+        assert_eq!(amount(2, 128.0, false), 1.0);
+        assert_eq!(amount(1, 64.0, false), 1.0);
+        assert_eq!(amount(2, 192.0, true), 0.0);
+    }
+
+    #[test]
+    fn pulse_protection_needs_sound_on_both_sides() {
+        let mut x = [0.0; LONG];
+        assert_eq!(pulse_gaps(&x, None).0, 0.0);
+        let fill = |part: &mut [f32]| {
+            for (i, v) in part.iter_mut().enumerate() {
+                *v = if i % 2 == 0 { 0.25 } else { -0.25 };
+            }
+        };
+        fill(&mut x[960..]);
+        assert_eq!(pulse_gaps(&x, None).0, 0.0);
+        fill(&mut x[..576]);
+        let (depth, rise) = pulse_gaps(&x, None);
+        assert_eq!(depth, 1.0);
+        assert_eq!(rise, [0.0, 24.0, 0.0]);
+        let mut steady = [0.0; LONG];
+        fill(&mut steady);
+        assert_eq!(pulse_gaps(&x, Some(&steady)).0, 0.0);
+        assert_eq!(pulse_gaps(&steady, Some(&x)).0, 0.0);
+    }
+
     /// Block types and granules of a signal.
     fn run(l: &[f32], r: Option<&[f32]>) -> Vec<(Block, Granule)> {
-        let m = Model::new(0, 44100.0, 1 + r.is_some() as usize, 64.0);
+        let m = Model::new(0, 44100.0, 1 + r.is_some() as usize, 64.0, false);
         let mut s = State::default();
         let at = |g: usize| 2048 + g * GRANULE;
         let cut = |x: &[f32], g: usize, reach: (usize, usize)| x[at(g) - reach.0..at(g) + reach.1].to_vec();
@@ -495,7 +568,7 @@ mod tests {
         let l: Vec<f32> = (0..1152 * 24).map(|_| noise(&mut seed)).collect();
         let r: Vec<f32> = (0..1152 * 24).map(|_| noise(&mut seed)).collect();
         for stereo in [false, true] {
-            let m = Model::new(0, 44100.0, 1 + stereo as usize, 128.0);
+            let m = Model::new(0, 44100.0, 1 + stereo as usize, 128.0, false);
             let at = |g: usize| 2048 + g * GRANULE;
             let n = (l.len() - 4096) / GRANULE;
             let mut scratch = PsyScratch::default();

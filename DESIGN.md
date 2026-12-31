@@ -1,4 +1,4 @@
-# fmp3: scope and design
+# Velvet MP3: scope and design
 
 Status: complete and tuned; results are in the [README](README.md). Open: listening tests, a run on x86 (the identity test in
 `tests/same.rs` will tell), hardware players, and a lawyer's review of provenance.
@@ -34,7 +34,8 @@ Legal streams that common decoders get wrong; the encoder never writes them, and
 - A channel's data that ends less than 32 bits before the end of the frame with another channel's behind it:
   libmpg123 loses its place.
 - Gapless playback: FFmpeg cuts the padding only if the encoder name (9 bytes) in the Info/Xing frame starts with
-  "LAME", "Lavf" or "Lavc"; CoreAudio fails with the last two. So the name is `LAME/fmp3`.
+  "LAME", "Lavf" or "Lavc"; CoreAudio fails with the last two. The nine-byte field therefore uses `LAME/VMP3`.
+  A separate 20-byte note identifies Velvet MP3 when it fits.
 - Length of CBR files: for an `Info` frame CoreAudio ignores the count of frames and takes the number of packets from the
   count of bytes and the bitrate, rounded up. Where the bytes are a whole number of frames it often finds one frame too
   many and plays 1152 samples of the padding: for 18% of all lengths at 32 kHz, where no frame is padded, and for a few
@@ -65,7 +66,7 @@ Legal streams that common decoders get wrong; the encoder never writes them, and
   exposure to LAME's source. It was reviewed for similarity to LAME on 2026-12-30, and nothing was found.
 - The history before 2026-12-30 was not published: the repository starts from the state of that day.
 - The threshold in quiet follows the loudness of the passage (`quiet_level`, `quiet_slope`, `quiet_release`). That idea is
-  publicly documented behaviour of other encoders; the formula and the constants are fmp3's own.
+  publicly documented behaviour of other encoders; the formula and the constants are Velvet MP3's own.
 - License: CC0-1.0 OR 0BSD, at the user's option. No credit is needed in any form. Contributions come under the same terms.
 - Rust's standard library is linked in, and its license (MIT or Apache-2.0) asks for a notice. Compiler and libraries of
   other languages have similar terms; the lawyer should say whether that matters.
@@ -111,6 +112,13 @@ Only 3 and 5 depend on frame order. Streaming uses the same path with a sliding 
   So a second measure goes with it: how much louder than the original a clip gets for 6 ms at a time between 1 and 6 kHz,
   after matching the levels (LAME plays 0.4 dB quieter). Check both whenever block types or short blocks change.
   Output at 32 kHz makes such sounds worse, as its blocks are longer.
+- For short blocks, `pulse_gaps` looks for a dip in first-difference energy between two louder passages. As the dip deepens
+  from 14 to 26 dB, the model gives quiet neighbours more weight and cuts the noise allowance at steep rises by up to 2.88 dB.
+  Applying this at low rates or in ABR hurt `fatboy`. Protection ramps up from 1.25 to 1.45 nominal bits per sample per
+  channel in CBR and VBR and stays off in ABR.
+  At 128 kbps CBR on `fatboy`, RMS error from 1 to 6 kHz fell 0.54 dB just before attacks and 0.85 dB during them.
+  The combined score rose 0.86 points while 2f fell 0.22. Across 281 clips at ten settings both scores barely moved on
+  average. The listener reported no audible difference.
 - Values of 0 and 1 can be coded as pairs or as quads, so the quads may start at any even line between the last value above 1
   and the last value that is not 0. `huffman::plan` chooses that start together with the regions and tables, and finds the fewest
   bits there are (a test compares it with trying every start). That saves 2.1% of the bits at 48 kbps, 1.3% at 64, 0.7% at 96,
@@ -151,7 +159,7 @@ together, or use clearly less energy, with the same output.
 ## Quality gates
 - Compare with LAME's best setting for each mode at matched file size: CBR 64-320, ABR, V0, V2, V4.
 - CBR is tested and tuned at every bitrate and sample rate of MPEG-1, in stereo and mono. Settings
-  follow the bitrate smoothly; no table per rate. fmp3 must be competitive with LAME and FLAME at each of them.
+  follow the bitrate smoothly; no table per rate. Velvet MP3 must be competitive with LAME and FLAME at each of them.
   Tune at about six bitrates; check the ones between, which show whether the settings interpolate well.
   From 224 up most metrics saturate: look at the worst clips and at noise-to-mask ratios, not only at averages.
 - VBR must beat LAME's V0 at the same average bitrate, on the usual metrics, on the worst clips and by ear. That is

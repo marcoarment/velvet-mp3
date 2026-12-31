@@ -1,9 +1,11 @@
-# fmp3
+# Velvet MP3
 
 An MP3 encoder in Rust, written from the standard and in the public domain.
 
-- Better sound than LAME at the same sample rate, at every bitrate, by several objective measures ([results](#quality)). One person
-  has listened blind so far, which found and fixed a bug.
+[Quality graphs](#quality) · [Interactive comparison](VELVET-COMPARISON.html) · [Music VBR](VELVET-COMPARISON.html#music)
+
+- Velvet scores above LAME at every tested CBR bitrate in the [listener model](#listener-model-results)
+  when both keep the input sample rate. A blind test with one listener found a bug that the model missed.
 - CBR, ABR and VBR; 32, 44.1 and 48 kHz; mono and stereo. The input may have any usual sample rate.
 - Gapless playback, exact seeking, ID3 tags with cover and chapters.
 - Uses all processor cores. The output is the same on every platform and for any number of threads.
@@ -15,23 +17,25 @@ Not made for: MPEG-2 and 2.5 (output below 32 kHz), 32-bit processors, being a d
 ## Command line
 
 ```
-cargo build --release          # makes target/release/fmp3
-fmp3 in.wav                    # in.mp3 with VBR quality 2, about 175 kbps for music in stereo
-fmp3 -V 0 in.wav out.mp3       # best VBR quality, about 230 kbps
-fmp3 -b 128 in.wav out.mp3     # constant bitrate
-fmp3 -b 64 -m --title "Episode 1" --cover art.jpg --chapters chapters.txt talk.wav
-fmp3 -a 160 in.flac out.mp3     # average bitrate; reads WAV, AIFF and FLAC
-fmp3 -V 4 -o mp3s *.flac       # many files at once
-ffmpeg -i in.m4a -f wav - | fmp3 - out.mp3
+cargo build --release              # makes target/release/velvetmp3
+velvetmp3 in.wav                   # in.mp3 with VBR quality 2, about 175 kbps for music in stereo
+velvetmp3 -V 0 in.wav out.mp3      # best VBR quality, about 230 kbps
+velvetmp3 -b 128 in.wav out.mp3    # constant bitrate
+velvetmp3 -b 64 -m --title "Episode 1" --cover art.jpg --chapters chapters.txt talk.wav
+velvetmp3 -a 160 in.flac out.mp3   # average bitrate; reads WAV, AIFF and FLAC
+velvetmp3 -V 4 -o mp3s *.flac      # many files at once
+ffmpeg -i in.m4a -f wav - | velvetmp3 - out.mp3
 ```
 
-`fmp3 --help` lists the options.
+`velvetmp3 --help` lists the options.
 
 ## Rust
 
+The Cargo package is `velvetmp3`. Import the library as `velvet`.
+
 ```rust
-let settings = fmp3::Settings { mode: fmp3::Mode::Cbr(128), ..Default::default() };
-let mut encoder = fmp3::Encoder::new(44100, 2, &settings)?;
+let settings = velvet::Settings { mode: velvet::Mode::Cbr(128), ..Default::default() };
+let mut encoder = velvet::Encoder::new(44100, 2, &settings)?;
 let mut mp3 = Vec::new();
 encoder.push_interleaved(&samples, &mut mp3)?;       // f32 with a full scale of 1; as often as needed
 let end = encoder.finish(&mut mp3);
@@ -40,50 +44,126 @@ mp3[..end.header.len()].copy_from_slice(&end.header); // length, seek points, wh
 
 ## C
 
-[`capi/include/fmp3.h`](capi/include/fmp3.h) has an example at the top. `cargo build --release` in `capi` makes a static and a
-dynamic library. Every push replaces the output, a refused one with nothing; after `fmp3_finish` the last output and the header
-stay readable until `fmp3_free`.
+Run `cargo build --release` in `capi` to build static and dynamic versions of `libvelvetmp3`.
+See the example in [`capi/include/velvetmp3.h`](capi/include/velvetmp3.h). Each push replaces the output.
+A rejected push clears it. After `velvet_finish`, the last output and the header stay readable until `velvet_free`.
 
 ## Swift
 
 Run `swift/build.sh`, then add this folder as a package.
 
 ```swift
-var tag = MP3Tag()
+import VelvetMP3
+
+var tag = VelvetTag()
 tag.title = "Episode 1"
 tag.chapters = [.init(start: 0, title: "Intro"), .init(start: 62.5, title: "News")]
-try MP3FileWriter.convert(wavURL, to: mp3URL, mode: .constant(kbps: 96), tag: tag)
+try VelvetFileWriter.convert(wavURL, to: mp3URL, mode: .constant(kbps: 96), tag: tag)
 ```
 
 `convert` reads what the system can read, with one or two channels and a sample rate that the encoder takes (the usual ones from
 8 to 192 kHz). It writes beside the destination and moves the file there at the end, so a failure leaves nothing behind and an
-older file whole. `MP3Encoder` takes samples or `AVAudioPCMBuffer`s of `Float32` or `Int16` and returns `Data`.
+older file whole. `VelvetEncoder` takes samples or `AVAudioPCMBuffer`s of `Float32` or `Int16` and returns `Data`.
 
 ## Browser
 
-`cargo build --release --target wasm32-unknown-unknown` in `capi`, then
-`node web/build.mjs capi/target/wasm32-unknown-unknown/release/fmp3.wasm web/fmp3.html`, makes one file that encodes, compares and
-runs blind tests without a server.
-[`web/fmp3.js`](web/fmp3.js) is the module behind it: `encode` for a whole file, or an `Encoder` that takes one `Float32Array` per
-channel piece by piece and must end with `finish()` or `free()`. `node web/check.mjs FMP3.wasm` tests it.
+Run these commands from the project root to build and test the standalone page.
+
+```sh
+(cd capi && cargo build --release --target wasm32-unknown-unknown)
+wasm=capi/target/wasm32-unknown-unknown/release/velvetmp3.wasm
+node web/build.mjs "$wasm" web/velvetmp3.html
+node web/check.mjs "$wasm"
+```
+
+Open `web/velvetmp3.html` to encode files, compare audio and run blind tests without a server.
+To embed the encoder, import `load` from [`web/velvetmp3.js`](web/velvetmp3.js) and call
+`const velvet = await load(wasmBytes)`. Use `velvet.encode` for a whole file. For streaming, create a
+`velvet.Encoder`, push one `Float32Array` per channel at a time and end with `finish()` or `free()`.
 
 ## Choices it makes for you
 
 - CBR and ABR keep a sample rate of 32, 44.1 or 48 kHz at every bitrate, and treble up to 14 kHz at 32 kbps in stereo, 18.5 at 64 and
   20 at 96. Below about 80 kbps, `-r 32000` trades treble for fewer artifacts. VBR of low quality does that by itself.
 - Input beyond full scale is clipped.
-- The encoder name in the file is `LAME/fmp3`. No code of LAME is involved; FFmpeg and browsers cut the padding for gapless
-  playback only if the name starts like that.
+- The encoder name in the file is `LAME/VMP3`. No code of LAME is involved; FFmpeg and browsers cut the padding for gapless
+  playback only if the name starts like that. When space permits, the frame also spells out `Velvet MP3`.
 
 ## Quality
 
-Measured on 78 to 80 clips per bitrate that were never used for tuning: music of many kinds, known problem clips, test
-recordings of single instruments, speech; stereo and mono. LAME is version 4.1 beta with
-`-q 2`.
+The [interactive comparison](VELVET-COMPARISON.html) lets you switch metrics, filter by clip type and
+inspect individual encodes. On GitHub, download the HTML file and open it in a browser. It works offline.
+The [method and results](benchmarks/README.md) cover 3,264 encodes of 56 clips. All scores are predictions.
+
+### Constant bitrate
+
+We encoded the same eight speech clips, eight music clips and eight clips of speech over music at each rate.
+All three MP3 encoders kept the input sample rate. Apple HE-AAC runs through 80 kbps. Opus (VBR) uses the same
+target rates, but its actual bitrate varies with the audio.
+
+At **64 kbps**, Velvet scored about as well as LAME at **92 kbps** across four measures. The first graph
+estimates that equivalent bitrate for each encoder. Higher is better. The estimate stops at 320 kbps,
+the highest LAME rate tested.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/cbr-dark.svg">
+  <img src="benchmarks/cbr-light.svg" alt="LAME-equivalent bitrate for Velvet MP3, LAME, FLAME, HE-AAC and Opus (VBR) at targets from 32 to 320 kbps.">
+</picture>
+
+The four measures sometimes disagree. At 64 kbps, Velvet outscored FLAME on ViSQOL, spectral error and
+magnitude noise-to-mask ratio (NMR). FLAME had the lower CDPAM distance. Arrows show which direction is better.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/cbr-metrics-dark.svg">
+  <img src="benchmarks/cbr-metrics-light.svg" alt="ViSQOL, CDPAM, spectral error and magnitude NMR by target bitrate on the 24 balanced clips.">
+</picture>
+
+### High-quality music
+
+The [music comparison](VELVET-COMPARISON.html#music) uses 32 separate stereo excerpts. The graphs below
+show encodes averaging at least 160 kbps. The vertical line marks **LAME V0 at 248.7 kbps**.
+Velvet V0 averaged 255.8 kbps, so we also tested Velvet V0.212 and Opus at a target of 248.004 kbps
+to match LAME V0’s total file size.
+
+At that size, Velvet had the lowest mean CDPAM distance and spectral error. Opus had the highest
+mean ViSQOL score and the lowest Zimtohrli distance. Only listening tests can tell us which differences
+are audible.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/music-high-dark.svg">
+  <img src="benchmarks/music-high-light.svg" alt="Four quality measures for Velvet MP3, LAME and Opus at high VBR rates, with a reference line at LAME V0.">
+</picture>
+
+### Quality per byte
+
+Across the full VBR range, the left graph shows predicted quality and the right shows **ViSQOL points
+above 1 per MB**. We divide the mean score above the scale minimum by the mean file size in decimal
+megabytes, including headers and padding. A smaller file can score better per byte even as quality falls.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/music-vbr-dark.svg">
+  <img src="benchmarks/music-vbr-light.svg" alt="ViSQOL and points per megabyte across Velvet and LAME V0–V9 and Opus VBR settings from 64 to 320 kbps.">
+</picture>
+
+We matched Velvet and Opus to [five LAME file sizes](benchmarks/README.md#music-vbr) within 0.04%
+across the 32 clips. Opus led on points per MB at all five sizes.
+
+| LAME preset | Mean kbps | Velvet pts/MB | LAME pts/MB | Opus pts/MB |
+|---|---:|---:|---:|---:|
+| V0 | 248.7 | 7.37 | 7.65 | 7.93 |
+| V2 | 183.0 | 9.70 | 9.94 | 10.75 |
+| V4 | 146.7 | 11.87 | 11.77 | 13.34 |
+| V6 | 109.5 | 15.54 | 14.45 | 17.41 |
+| V8 | 83.9 | 18.22 | 12.64 | 22.31 |
+
+### Listener model results
+
+A separate test used 78 to 80 clips per bitrate that were never used for tuning. They include music of many kinds,
+known problem clips, single instruments and speech in stereo and mono. LAME is version 4.1 beta with `-q 2`.
 
 The score is a blend of 15 measures fitted to the listening tests of ODAQ, in points on a scale from 0 to 100. Twice the bitrate
 is worth about 40 points at 48 kbps, 32 at 128 and 25 at 256. The table shows points above LAME and the share of clips
-on which fmp3 is ahead.
+on which Velvet MP3 is ahead.
 
 | kbps | points | clips | | kbps | points | clips |
 |---:|---:|---:|---|---:|---:|---:|
@@ -95,7 +175,7 @@ on which fmp3 is ahead.
 | 80 | +18.0 | 78 of 78 | | 256 | +11.3 | 78 of 78 |
 | 96 | +15.1 | 77 of 77 | | 320 | +12.2 | 77 of 77 |
 
-LAME had to keep the sample rate of the input here. When it may go down to 24 kHz, where fmp3 cannot follow, the lead
+LAME had to keep the sample rate of the input here. When it may go down to 24 kHz, where Velvet MP3 cannot follow, the lead
 is gone at 32 kbps (38 of 78 clips) and 8.0 points at 40 kbps.
 
 VBR at the sizes of LAME's: `-V 0` +8.0 (90 of 91 clips), `-V 2` +9.5 (89 of 91), `-V 4` +11.7 (90 of 91), `-V 9` +32.8 (91 of 91).
@@ -103,7 +183,7 @@ Against Helix Ultra's VBR, at the same average size from 96 to 200 kbps: +3.8 po
 
 A second model that had no part in the tuning (the 2f-model) agrees, on a scale from 0 to 100:
 
-| kbps | LAME | fmp3 |
+| kbps | LAME | Velvet MP3 |
 |---:|---:|---:|
 | 48 | 35.0 | 43.0 |
 | 64 | 44.9 | 55.2 |
@@ -111,8 +191,8 @@ A second model that had no part in the tuning (the 2f-model) agrees, on a scale 
 | 128 | 80.5 | 88.9 |
 | 192 | 99.4 | 99.6 |
 
-Encoding a file five times in a row at 128 kbps, by the same model on 27 tuning clips: LAME falls from 80 to 31 points, fmp3 from 91 to 90,
-as it finds its own values again. With a cut between the generations, which prevents that, LAME falls to 40 and fmp3 to 67.
+Encoding a file five times in a row at 128 kbps, by the same model on 27 tuning clips: LAME falls from 80 to 31 points, Velvet MP3 from 91 to 90,
+as it finds its own values again. With a cut between the generations, which prevents that, LAME falls to 40 and Velvet MP3 to 67.
 
 These are predictions, not ears, and they can miss short moments: a voice made of rapid pulses had the highest score and
 sounded worst, until a listener said so. From 192 kbps up nearly everything is hard to tell from the original anyway. The clips on which
@@ -128,12 +208,12 @@ On an Apple M6, times faster than real time for one stereo file at 44.1 kHz:
 | `-b 320` | 42 | 213 |
 | `-V 2` | 68 | 393 |
 
-LAME `-q 2`, which has one thread, reaches 148. So for one file on a whole computer fmp3 is faster, and per core it is
+LAME `-q 2`, which has one thread, reaches 148. So for one file on a whole computer Velvet MP3 is faster, and per core it is
 three times slower.
 
 ## License
 
-fmp3 is dedicated to the public domain under [CC0 1.0](LICENSE-CC0). If you prefer a license, you may use it
+Velvet MP3 is dedicated to the public domain under [CC0 1.0](LICENSE-CC0). If you prefer a license, you may use it
 under [0BSD](LICENSE-0BSD) instead. Do whatever you want with it. No credit is needed, and there is no warranty.
 
 [`tools/minimp3.h`](https://github.com/lieff/minimp3) is also CC0. It is only used to generate tables and to check output.

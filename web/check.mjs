@@ -1,11 +1,11 @@
-// node check.mjs FMP3.wasm: uses the module as a stranger would, also wrongly, and looks for memory that is lost
+// node check.mjs velvetmp3.wasm: uses the module as a stranger would, also wrongly, and looks for memory that is lost
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { load } from "./fmp3.js";
+import { load } from "./velvetmp3.js";
 
 const here = new URL(".", import.meta.url);
 const wasm = fs.readFileSync(process.argv[2]);
@@ -15,8 +15,8 @@ const real = WebAssembly.instantiate;
 const instantiate = async (...a) => {
   const made = await real(...a);
   memory = made.instance.exports.memory;
-  const push = made.instance.exports.fmp3_push;
-  const exports = { ...made.instance.exports, fmp3_push: (...b) => { if (trap) throw new WebAssembly.RuntimeError("unreachable"); return push(...b); } };
+  const push = made.instance.exports.velvet_push;
+  const exports = { ...made.instance.exports, velvet_push: (...b) => { if (trap) throw new WebAssembly.RuntimeError("unreachable"); return push(...b); } };
   return { instance: { exports } };
 };
 WebAssembly.instantiate = instantiate;
@@ -119,7 +119,7 @@ steady(() => encode([tone(100), tone(100)], cbr));
 
 // the worker of the page: after a trap the next job gets a new instance
 {
-  const source = ["fmp3.js", "worker.js"].map((name) => fs.readFileSync(new URL(name, here), "utf8")).join("").replaceAll(/^export /gm, "");
+  const source = ["velvetmp3.js", "worker.js"].map((name) => fs.readFileSync(new URL(name, here), "utf8")).join("").replaceAll(/^export /gm, "");
   const posted = [];
   const send = new Function("postMessage", `let onmessage;${source};return (data) => onmessage({ data });`)((m) => posted.push(m));
   const job = { wasm, pcm: [tone(50000), tone(50000)], settings: { sampleRate: 44100, mode: "cbr", kbps: 128 } };
@@ -140,7 +140,7 @@ steady(() => encode([tone(100), tone(100)], cbr));
 
 // test.mjs says what it cannot read
 {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "fmp3-"));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), "velvetmp3-"));
   const chunk = (id, body) => {
     const head = Buffer.alloc(8);
     head.write(id, 0, "latin1");

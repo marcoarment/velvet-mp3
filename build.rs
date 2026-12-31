@@ -12,7 +12,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let obj = out_dir.join("apple.o");
-    let lib = out_dir.join("libfmp3_apple.a");
+    let lib = out_dir.join("libvelvet_apple.a");
 
     let target = env::var("TARGET").unwrap_or_default();
     let (sdk, min_flag) = if target.ends_with("apple-ios-sim") || target == "x86_64-apple-ios" {
@@ -63,11 +63,11 @@ fn main() {
         .arg(&lib)
         .arg(&obj)
         .status()
-        .expect("failed to invoke ar for libfmp3_apple.a");
-    assert!(status.success(), "ar failed creating libfmp3_apple.a");
+        .expect("failed to invoke ar for libvelvet_apple.a");
+    assert!(status.success(), "ar failed creating libvelvet_apple.a");
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=fmp3_apple");
+    println!("cargo:rustc-link-lib=static=velvet_apple");
     println!("cargo:rustc-link-lib=framework=Accelerate");
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");

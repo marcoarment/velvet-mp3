@@ -1,21 +1,21 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// Run swift/build.sh first: it builds swift/CFMP3.xcframework.
+// Run swift/build.sh first: it builds swift/CVelvetMP3.xcframework.
 let package = Package(
-    name: "FMP3",
+    name: "VelvetMP3",
     platforms: [.iOS(.v15), .macOS(.v12)],
-    products: [.library(name: "FMP3", targets: ["FMP3"])],
+    products: [.library(name: "VelvetMP3", targets: ["VelvetMP3"])],
     targets: [
-        .binaryTarget(name: "CFMP3", path: "swift/CFMP3.xcframework"),
+        .binaryTarget(name: "CVelvetMP3", path: "swift/CVelvetMP3.xcframework"),
         .target(
-            name: "FMP3",
-            dependencies: ["CFMP3"],
-            path: "swift/Sources/FMP3",
+            name: "VelvetMP3",
+            dependencies: ["CVelvetMP3"],
+            path: "swift/Sources/VelvetMP3",
             linkerSettings: [
                 .linkedFramework("Foundation"),
             ]
         ),
-        .testTarget(name: "FMP3Tests", dependencies: ["FMP3"], path: "swift/Tests/FMP3Tests"),
+        .testTarget(name: "VelvetMP3Tests", dependencies: ["VelvetMP3"], path: "swift/Tests/VelvetMP3Tests"),
     ]
 )

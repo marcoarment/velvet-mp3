@@ -1,16 +1,17 @@
 [package]
-name = "fmp3"
+name = "velvetmp3"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
 license = "CC0-1.0 OR 0BSD"
-description = "MPEG-1 Layer III encoder"
+description = "Velvet MP3, an MPEG-1 Layer III encoder"
 
 [lib]
+name = "velvet"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "fmp3"
+name = "velvetmp3"
 path = "src/main.rs"
 required-features = ["std"]
 

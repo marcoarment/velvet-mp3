@@ -1,7 +1,7 @@
 //! Random signals, settings and cuts; the streams must keep the rules of the format.
 //! CASES=100000 cargo test --release --test fuzz looks for longer, SEED= elsewhere.
 
-use fmp3::{Encoder, Mode, Settings, INPUT_RATES};
+use velvet::{Encoder, Mode, Settings, INPUT_RATES};
 
 struct Random(u64);
 

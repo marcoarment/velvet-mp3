@@ -1,4 +1,4 @@
-// Apple hardware acceleration for fmp3:
+// Apple hardware acceleration for Velvet MP3:
 // 1. Accelerate vDSP_fft_zip (cached radix-2 FFT setups for 16..4096)
 // 2. Accelerate AMX/SME cblas_sgemm for per-granule psychoacoustic spreading
 // 3. Metal GPU compute shaders (StorageModeShared unified memory, zero-copy staging):
@@ -29,7 +29,7 @@ static void ensure_fft_setups(void) {
     });
 }
 
-void fmp3_apple_fft_inplace(float *re, float *im, int32_t log2n) {
+void velvet_apple_fft_inplace(float *re, float *im, int32_t log2n) {
     ensure_fft_setups();
     DSPSplitComplex sc = { re, im };
     vDSP_fft_zip(g_fft_setups[log2n], &sc, 1, (vDSP_Length)log2n, kFFTDirection_Forward);
@@ -39,7 +39,7 @@ void fmp3_apple_fft_inplace(float *re, float *im, int32_t log2n) {
 // 2. Accelerate AMX/SME cblas_sgemm for psychoacoustic spreading
 // ---------------------------------------------------------------------------
 
-void fmp3_apple_spread_sgemm(
+void velvet_apple_spread_sgemm(
     const float *masker,
     const float *spread,
     float *out,
@@ -1717,7 +1717,7 @@ static bool ensure_metal(void) {
     return g_mtl_ok;
 }
 
-int32_t fmp3_apple_resample_stereo(
+int32_t velvet_apple_resample_stereo(
     const float *xl, const float *xr, const float *filt,
     float *ol, float *or_,
     uint32_t in_len, uint32_t filt_len, uint32_t count,
@@ -1751,7 +1751,7 @@ int32_t fmp3_apple_resample_stereo(
     return 1;
 }
 
-int32_t fmp3_apple_resample_mono(
+int32_t velvet_apple_resample_mono(
     const float *x, const float *filt, float *o,
     uint32_t in_len, uint32_t filt_len, uint32_t count,
     uint32_t given, uint32_t start, uint32_t up, uint32_t down, uint32_t taps
@@ -1780,7 +1780,7 @@ int32_t fmp3_apple_resample_mono(
 }
 
 // Zero-copy psy staging: Rust acquires shared MTLBuffer pointers, writes power & short_energy directly, then runs.
-int32_t fmp3_apple_psy_acquire(
+int32_t velvet_apple_psy_acquire(
     uint32_t rows,
     uint32_t short_en_len,
     float **out_pw,
@@ -1796,7 +1796,7 @@ int32_t fmp3_apple_psy_acquire(
     return 1;
 }
 
-int32_t fmp3_apple_psy_run(
+int32_t velvet_apple_psy_run(
     const PsyPartDesc *parts,
     const float *spread,
     const PsyBandDesc *bands,
@@ -1871,7 +1871,7 @@ int32_t fmp3_apple_psy_run(
 }
 
 // Async subbands + MDCT: commit early (overlapped with CPU FFTs), wait & read zero-copy later.
-void *fmp3_apple_subbands_mdct_begin(
+void *velvet_apple_subbands_mdct_begin(
     const float *pcm_ch0,
     const float *pcm_ch1,
     uint32_t pcm_stride,
@@ -1933,7 +1933,7 @@ void *fmp3_apple_subbands_mdct_begin(
     return handle;
 }
 
-const float *fmp3_apple_subbands_mdct_wait(void *handle) {
+const float *velvet_apple_subbands_mdct_wait(void *handle) {
     if (!handle) return NULL;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)handle;
@@ -1943,7 +1943,7 @@ const float *fmp3_apple_subbands_mdct_wait(void *handle) {
 }
 
 // Zero-copy double-buffered async eval_curves + VBR search/quantize + CBR convex-hull estimate
-int32_t fmp3_apple_eval_acquire(
+int32_t velvet_apple_eval_acquire(
     uint32_t slot,
     uint32_t n_granules,
     uint32_t n_tasks,
@@ -1972,7 +1972,7 @@ int32_t fmp3_apple_eval_acquire(
     return 1;
 }
 
-void *fmp3_apple_eval_begin(
+void *velvet_apple_eval_begin(
     uint32_t slot,
     uint32_t n_granules,
     uint32_t n_tasks,
@@ -2077,7 +2077,7 @@ void *fmp3_apple_eval_begin(
     return handle;
 }
 
-int32_t fmp3_apple_eval_wait(
+int32_t velvet_apple_eval_wait(
     uint32_t slot,
     void *handle,
     const float **out_root,
@@ -2098,7 +2098,7 @@ int32_t fmp3_apple_eval_wait(
 }
 
 // Zero-copy double-buffered async GPU polish (84 parallel (band, cand) threads per granule)
-int32_t fmp3_apple_polish_acquire(
+int32_t velvet_apple_polish_acquire(
     uint32_t slot,
     uint32_t n_granules,
     float **out_ax,
@@ -2116,7 +2116,7 @@ int32_t fmp3_apple_polish_acquire(
     return 1;
 }
 
-void *fmp3_apple_polish_begin(
+void *velvet_apple_polish_begin(
     uint32_t slot,
     uint32_t n_granules,
     const float *pow43,
@@ -2168,7 +2168,7 @@ void *fmp3_apple_polish_begin(
     return handle;
 }
 
-const PolishOut *fmp3_apple_polish_wait(uint32_t slot, void *handle) {
+const PolishOut *velvet_apple_polish_wait(uint32_t slot, void *handle) {
     if (!handle || slot >= 2) return NULL;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)handle;

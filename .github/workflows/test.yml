@@ -14,11 +14,11 @@ jobs:
         working-directory: capi
       - if: runner.os == 'Linux'
         run: |
-          cc -Wall -Wextra -Icapi/include capi/tests/test.c capi/target/release/libfmp3.a -lm -lpthread -ldl -o ctest
+          cc -Wall -Wextra -Icapi/include capi/tests/test.c capi/target/release/libvelvetmp3.a -lm -lpthread -ldl -o ctest
           ./ctest
           rustup target add wasm32-unknown-unknown
           (cd capi && cargo build --release --target wasm32-unknown-unknown)
-          node web/check.mjs capi/target/wasm32-unknown-unknown/release/fmp3.wasm
+          node web/check.mjs capi/target/wasm32-unknown-unknown/release/velvetmp3.wasm
       - if: runner.os == 'macOS'
         run: |
           rustup target add x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios

@@ -1,7 +1,7 @@
-//! An MP3 encoder: MPEG-1 Layer III, written from ISO/IEC 11172-3.
+//! Velvet MP3 is an MPEG-1 Layer III encoder written from ISO/IEC 11172-3.
 //!
 //! ```
-//! use fmp3::{Encoder, Mode, Settings, Tag};
+//! use velvet::{Encoder, Mode, Settings, Tag};
 //!
 //! let samples = vec![0f32; 2 * 44100]; // left and right in turn, with a full scale of 1
 //!

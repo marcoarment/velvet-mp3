@@ -1,7 +1,7 @@
 //! Pin each search and acceleration path separately. The signal is made of integers, so that it is the same as well.
 //! After a change that is meant to alter the output, run with `--nocapture` and copy the new sums.
 
-use fmp3::{encode, Mode, Settings};
+use velvet::{encode, Mode, Settings};
 
 fn signal(samples: usize, channels: usize) -> Vec<Vec<f32>> {
     let mut seed = 1u32;
@@ -30,23 +30,23 @@ fn signal(samples: usize, channels: usize) -> Vec<Vec<f32>> {
 fn output_is_the_same_everywhere() {
     #[cfg(all(feature = "apple", target_vendor = "apple"))]
     let cases = [
-        (44100, 2, Mode::Cbr(128), 0x98880f41d8a8290c),
-        (44100, 2, Mode::Cbr(48), 0x001d8a81715915ca),
-        (48000, 1, Mode::Cbr(64), 0x6041dae5f886d1c3),
-        (96000, 2, Mode::Cbr(320), 0x48cc27d4afee2f71),
-        (32000, 2, Mode::Abr(100), 0xd9399f8f8d1ec632),
-        (44100, 2, Mode::Vbr(0.0), 0xad98dd61dcf0867d),
-        (48000, 1, Mode::Vbr(5.0), 0x33c8c5655fb810e6),
+        (44100, 2, Mode::Cbr(128), 0xe2ecce5ab3595950),
+        (44100, 2, Mode::Cbr(48), 0xdba9204a0d4553f2),
+        (48000, 1, Mode::Cbr(64), 0x59f12870cef7850e),
+        (96000, 2, Mode::Cbr(320), 0x5fccc2e26e6f4df1),
+        (32000, 2, Mode::Abr(100), 0x872541467d25ed06),
+        (44100, 2, Mode::Vbr(0.0), 0xe59bf3a6d80d3fdd),
+        (48000, 1, Mode::Vbr(5.0), 0xebddc8fe8b774eda),
     ];
     #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
     let cases = [
-        (44100, 2, Mode::Cbr(128), 0x7cdaa64a210a00d4),
-        (44100, 2, Mode::Cbr(48), 0xc332924d67627a2e),
-        (48000, 1, Mode::Cbr(64), 0x2c75fd8c4d22d25c),
-        (96000, 2, Mode::Cbr(320), 0x3422d3395a8200cf),
-        (32000, 2, Mode::Abr(100), 0xb4ce002be5df4244),
-        (44100, 2, Mode::Vbr(0.0), 0xc57c95779d6b4862),
-        (48000, 1, Mode::Vbr(5.0), 0x1b8158be1c0a8856),
+        (44100, 2, Mode::Cbr(128), 0x15eaca79d7c04f74),
+        (44100, 2, Mode::Cbr(48), 0x0a8f8ce2d7511aea),
+        (48000, 1, Mode::Cbr(64), 0x30cf99de40b4e691),
+        (96000, 2, Mode::Cbr(320), 0xccbb36fe34b61577),
+        (32000, 2, Mode::Abr(100), 0xf1c6410d7683c18c),
+        (44100, 2, Mode::Vbr(0.0), 0xc2b0bd69d482363a),
+        (48000, 1, Mode::Vbr(5.0), 0xe1156a68fd82db32),
     ];
     let mut wrong = 0;
     for (rate, channels, mode, sum) in cases {
