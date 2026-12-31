@@ -903,8 +903,18 @@ impl Shared {
     }
 }
 
-/// Run `f` for 0..n on several threads; results in order.
-#[cfg(feature = "std")]
+/// Run `f` for 0..n on the threads of the encoder's pool; results in order. Outside of a pool it runs here.
+#[cfg(feature = "rayon")]
+fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    if threads <= 1 || n <= 1 || rayon::current_thread_index().is_none() {
+        return (0..n).map(f).collect();
+    }
+    use rayon::prelude::*;
+    (0..n).into_par_iter().map(f).collect()
+}
+
+/// The same without the feature `rayon`: threads that are started for each call, which costs more.
+#[cfg(all(feature = "std", not(feature = "rayon")))]
 fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if threads <= 1 || n <= 1 {
         return (0..n).map(f).collect();
@@ -936,6 +946,24 @@ fn parallel<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) ->
 #[cfg(not(feature = "std"))]
 fn parallel<T: Send>(n: usize, _threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     (0..n).map(f).collect()
+}
+
+/// `a` and `b` at the same time, where there is a pool.
+#[cfg(feature = "rayon")]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+fn both<A: Send, B: Send>(threads: usize, a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    if threads <= 1 || rayon::current_thread_index().is_none() {
+        let first = a();
+        return (first, b());
+    }
+    rayon::join(a, b)
+}
+
+#[cfg(not(feature = "rayon"))]
+#[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
+fn both<A, B>(_threads: usize, a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
+    let first = a();
+    (first, b())
 }
 
 /// A frame can spend different amounts on its two granules and on each
@@ -1016,38 +1044,35 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
 }
 
 /// Choose a point per frame: least total distortion with the reservoir never overdrawn.
-/// `held`: bytes in the reservoir before the first frame.
-fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: usize) -> Vec<usize> {
+/// `held`: bytes in the reservoir before the first frame. `rows`: memory that is kept from call to call.
+///
+/// Row `f` of `rows` is the cost of each state of the reservoir before frame `f`. The way forward only takes the
+/// least cost for each state. Which point gave it is found again on the way back, from the kept rows, for the one
+/// state of each frame that the result passes: remembering it for every state was most of the work.
+fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: usize, rows: &mut Vec<f32>) -> Vec<usize> {
     let states = reservoir + 1;
     debug_assert!(states <= RESERVOIR + 1);
-    let mut cost_buf = [f32::INFINITY; RESERVOIR + 1];
-    let mut next_buf = [f32::INFINITY; RESERVOIR + 1];
-    let (mut cost, mut next) = (&mut cost_buf[..states], &mut next_buf[..states]);
-    cost[held] = 0.0;
+    if rows.len() < (frames.len() + 1) * states {
+        rows.resize((frames.len() + 1) * states, f32::INFINITY);
+    }
+    rows[..states].fill(f32::INFINITY);
+    rows[held] = 0.0;
     let mut active_lo = held;
     let mut active_hi = held;
-    let mut from = vec![0u8; states * frames.len()];
-    let mut full = Vec::with_capacity(frames.len()); // state before a full reservoir
-    let mut pick = [0u32; RESERVOIR + 1];
+    let mut active = Vec::with_capacity(frames.len()); // states that can be reached before each frame
+    let mut full = Vec::with_capacity(frames.len()); // state before a full reservoir, and the point that fills it
     let mut clamps: Vec<(u16, u16)> = Vec::with_capacity(64);
-    let mut spans: Vec<(usize, usize, usize, f32, u32)> = Vec::with_capacity(64);
+    let mut spans: Vec<(usize, usize, usize, f32)> = Vec::with_capacity(64);
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn update_span(cost: &[f32], next: &mut [f32], pick: &mut [u32], r_off: usize, to_lo: usize, to_hi: usize, dist: f32, idx: u32) {
+    fn update_span(cost: &[f32], next: &mut [f32], r_off: usize, to_lo: usize, to_hi: usize, dist: f32) {
         let len = to_hi - to_lo;
-        let cs = &cost[r_off..r_off + len];
-        let ns = &mut next[to_lo..to_hi];
-        let ps = &mut pick[to_lo..to_hi];
-        for ((&c, nxt), pk) in cs.iter().zip(ns.iter_mut()).zip(ps.iter_mut()) {
-            let old_n = *nxt;
-            let old_p = *pk;
-            let v = c + dist;
-            let mask = 0u32.wrapping_sub((v < old_n) as u32);
-            *nxt = f32::from_bits((v.to_bits() & mask) | (old_n.to_bits() & !mask));
-            *pk = (idx & mask) | (old_p & !mask);
+        for (&c, nxt) in cost[r_off..r_off + len].iter().zip(&mut next[to_lo..to_hi]) {
+            *nxt = nxt.min(c + dist);
         }
     }
-    for ((points, &cap), back) in frames.iter().zip(capacity).zip(from.chunks_exact_mut(states)) {
+    for (f, (points, &cap)) in frames.iter().zip(capacity).enumerate() {
+        let (cost, next) = rows[f * states..(f + 2) * states].split_at_mut(states);
+        let cost = &*cost;
         next.fill(f32::INFINITY);
         clamps.clear();
         spans.clear();
@@ -1066,7 +1091,7 @@ fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: u
             if to_start < reservoir {
                 let n = (reservoir - to_start).min(active_hi - r_start + 1);
                 let to_end = to_start + n;
-                spans.push((r_start, to_start, to_end, p.distortion, i as u32));
+                spans.push((r_start, to_start, to_end, p.distortion));
                 next_lo = next_lo.min(to_start);
                 next_hi = next_hi.max(to_end - 1);
             }
@@ -1075,22 +1100,22 @@ fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: u
                 clamps.push((clamp_start as u16, i as u16));
             }
         }
-        // Batch 4 points at a time over their common overlapping `to` range (4x fewer next/pick loads & stores).
+        // Batch 4 points at a time over their common overlapping `to` range (4x fewer loads and stores of `next`).
         let mut sp_chunks = spans.chunks_exact(4);
         for ch in &mut sp_chunks {
-            let (r0, ts0, te0, d0, i0) = ch[0];
-            let (r1, ts1, te1, d1, i1) = ch[1];
-            let (r2, ts2, te2, d2, i2) = ch[2];
-            let (r3, ts3, te3, d3, i3) = ch[3];
+            let (r0, ts0, te0, d0) = ch[0];
+            let (r1, ts1, te1, d1) = ch[1];
+            let (r2, ts2, te2, d2) = ch[2];
+            let (r3, ts3, te3, d3) = ch[3];
             let ov_lo = ts0.max(ts1).max(ts2).max(ts3);
             let ov_hi = te0.min(te1).min(te2).min(te3);
             if ov_lo + 8 <= ov_hi {
-                for &(rs, ts, te, d, idx) in ch {
+                for &(rs, ts, te, d) in ch {
                     if ts < ov_lo {
-                        update_span(cost, next, &mut pick, rs, ts, ov_lo, d, idx);
+                        update_span(cost, next, rs, ts, ov_lo, d);
                     }
                     if ov_hi < te {
-                        update_span(cost, next, &mut pick, rs + (ov_hi - ts), ov_hi, te, d, idx);
+                        update_span(cost, next, rs + (ov_hi - ts), ov_hi, te, d);
                     }
                 }
                 let len = ov_hi - ov_lo;
@@ -1098,38 +1123,19 @@ fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: u
                 let c1 = &cost[r1 + (ov_lo - ts1)..r1 + (ov_lo - ts1) + len];
                 let c2 = &cost[r2 + (ov_lo - ts2)..r2 + (ov_lo - ts2) + len];
                 let c3 = &cost[r3 + (ov_lo - ts3)..r3 + (ov_lo - ts3) + len];
-                let ns = &mut next[ov_lo..ov_hi];
-                let ps = &mut pick[ov_lo..ov_hi];
-                for (((((&a0, &a1), &a2), &a3), nxt), pk) in c0.iter().zip(c1).zip(c2).zip(c3).zip(ns.iter_mut()).zip(ps.iter_mut()) {
-                    let mut bn = *nxt;
-                    let mut bp = *pk;
-                    let v0 = a0 + d0;
-                    let m0 = 0u32.wrapping_sub((v0 < bn) as u32);
-                    bn = f32::from_bits((v0.to_bits() & m0) | (bn.to_bits() & !m0));
-                    bp = (i0 & m0) | (bp & !m0);
-                    let v1 = a1 + d1;
-                    let m1 = 0u32.wrapping_sub((v1 < bn) as u32);
-                    bn = f32::from_bits((v1.to_bits() & m1) | (bn.to_bits() & !m1));
-                    bp = (i1 & m1) | (bp & !m1);
-                    let v2 = a2 + d2;
-                    let m2 = 0u32.wrapping_sub((v2 < bn) as u32);
-                    bn = f32::from_bits((v2.to_bits() & m2) | (bn.to_bits() & !m2));
-                    bp = (i2 & m2) | (bp & !m2);
-                    let v3 = a3 + d3;
-                    let m3 = 0u32.wrapping_sub((v3 < bn) as u32);
-                    *nxt = f32::from_bits((v3.to_bits() & m3) | (bn.to_bits() & !m3));
-                    *pk = (i3 & m3) | (bp & !m3);
+                for ((((&a0, &a1), &a2), &a3), nxt) in c0.iter().zip(c1).zip(c2).zip(c3).zip(&mut next[ov_lo..ov_hi]) {
+                    *nxt = nxt.min(a0 + d0).min(a1 + d1).min(a2 + d2).min(a3 + d3);
                 }
             } else {
-                for &(rs, ts, te, d, idx) in ch {
-                    update_span(cost, next, &mut pick, rs, ts, te, d, idx);
+                for &(rs, ts, te, d) in ch {
+                    update_span(cost, next, rs, ts, te, d);
                 }
             }
         }
-        for &(rs, ts, te, d, idx) in sp_chunks.remainder() {
-            update_span(cost, next, &mut pick, rs, ts, te, d, idx);
+        for &(rs, ts, te, d) in sp_chunks.remainder() {
+            update_span(cost, next, rs, ts, te, d);
         }
-        let mut top = 0;
+        let mut top = (0, 0);
         if !clamps.is_empty() {
             clamps.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let mut cursor = active_hi + 1;
@@ -1158,31 +1164,43 @@ fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: u
             }
             if best_val < next[reservoir] {
                 next[reservoir] = best_val;
-                pick[reservoir] = best_i as u32;
-                top = best_clamp + cost[best_clamp..=active_hi].iter().position(|&c| c == best_smin).unwrap_or(0);
+                top = (best_clamp + cost[best_clamp..=active_hi].iter().position(|&c| c == best_smin).unwrap_or(0), best_i);
                 next_lo = next_lo.min(reservoir);
                 next_hi = reservoir;
             }
         }
-        for (b, &p) in back[next_lo..=next_hi].iter_mut().zip(&pick[next_lo..=next_hi]) {
-            *b = p as u8;
-        }
         full.push(top);
+        active.push((active_lo, active_hi));
         // keep the sums small
         let slice = &mut next[next_lo..=next_hi];
         let least = slice.iter().copied().fold(f32::INFINITY, f32::min);
         assert!(least.is_finite(), "no level fits");
         slice.iter_mut().for_each(|c| *c -= least);
-        core::mem::swap(&mut cost, &mut next);
         active_lo = next_lo;
         active_hi = next_hi;
     }
+    let cost = &rows[frames.len() * states..(frames.len() + 1) * states];
     let mut r = (0..states).min_by(|&a, &b| cost[a].total_cmp(&cost[b])).unwrap_or(0);
     let mut out = vec![0; frames.len()];
     for f in (0..frames.len()).rev() {
-        let i = from[f * states + r] as usize;
-        out[f] = i;
-        r = if r == reservoir { full[f] } else { r + frames[f][i].bytes - capacity[f] };
+        if r == reservoir {
+            (r, out[f]) = full[f];
+            continue;
+        }
+        // The same sums as on the way forward, in the same order: the first of the least is the point.
+        let (cost, cap, (lo, hi)) = (&rows[f * states..(f + 1) * states], capacity[f], active[f]);
+        let mut best = (f32::INFINITY, 0);
+        for (i, p) in frames[f].iter().enumerate() {
+            let from = (r + p.bytes).wrapping_sub(cap);
+            if p.distortion.is_finite() && r + p.bytes >= cap && from >= lo && from <= hi {
+                let v = cost[from] + p.distortion;
+                if v < best.0 {
+                    best = (v, i);
+                }
+            }
+        }
+        out[f] = best.1;
+        r = r + frames[f][best.1].bytes - cap;
     }
     out
 }
@@ -1370,6 +1388,16 @@ pub struct Summary {
 pub struct Encoder {
     mode: Mode,
     threads: usize,
+    /// The threads, kept from chunk to chunk: starting them each time cost more than the work of a small chunk.
+    #[cfg(feature = "rayon")]
+    pool: Option<rayon::ThreadPool>,
+    /// The main data of the chunk's frames, where `variable` has written it already.
+    bodies: Vec<Vec<u8>>,
+    /// Memory of `allocate`.
+    rows: Vec<f32>,
+    /// What the last chunk needs no more. With several threads it is freed beside the next chunk's work: each
+    /// frame owns the lines of its granules, and freeing them in turn held up all threads.
+    old: (Vec<Analysis>, Vec<Level>),
     sample_rate: u32,
     rate: usize,
     side: usize,
@@ -1477,9 +1505,22 @@ impl Encoder {
             _ => None,
         };
         let (chunk, look) = if s.live { (LIVE_CHUNK, LIVE_AHEAD) } else { (CHUNK, AHEAD) };
+        // The chunks run inside the pool, so its threads get the stack of a main thread. Without threads from
+        // the system, one does everything.
+        #[cfg(feature = "rayon")]
+        let pool = if s.threads > 1 { rayon::ThreadPoolBuilder::new().num_threads(s.threads).stack_size(8 << 20).build().ok() } else { None };
+        #[cfg(feature = "rayon")]
+        let threads = if pool.is_some() { s.threads } else { 1 };
+        #[cfg(not(feature = "rayon"))]
+        let threads = s.threads.max(1);
         Ok(Encoder {
             mode: s.mode,
-            threads: s.threads.max(1),
+            threads,
+            #[cfg(feature = "rayon")]
+            pool,
+            bodies: Vec::new(),
+            rows: Vec::new(),
+            old: (Vec::new(), Vec::new()),
             sample_rate,
             rate,
             side: if channels == 2 { 32 } else { 17 },
@@ -1550,7 +1591,7 @@ impl Encoder {
         if pcm.len() != self.channels() || pcm.iter().any(|x| x.len() != pcm[0].len()) {
             return Err(Error::Channels);
         }
-        self.push_with(pcm[0].len(), |ch, i| pcm[ch][i], out);
+        self.push_with(pcm[0].len(), |ch, from, to| pcm[ch][from..to].iter().copied(), out);
         Ok(())
     }
 
@@ -1563,11 +1604,17 @@ impl Encoder {
         if pcm.len() % n != 0 {
             return Err(Error::Channels);
         }
-        self.push_with(pcm.len() / n, |ch, i| pcm[i * n + ch], out);
+        if n == 2 {
+            // a constant step, so that the compiler takes several samples at once
+            self.push_with(pcm.len() / 2, |ch, from, to| pcm[2 * from..2 * to].chunks_exact(2).map(move |c| c[ch & 1]), out);
+        } else {
+            self.push_with(pcm.len() / n, |ch, from, to| pcm[from * n..to * n].chunks_exact(n).map(move |c| c[ch]), out);
+        }
         Ok(())
     }
 
-    fn push_with(&mut self, len: usize, get: impl Fn(usize, usize) -> f32, out: &mut Vec<u8>) {
+    /// `get(channel, from, to)` gives the samples `from..to` of a channel.
+    fn push_with<I: Iterator<Item = f32>>(&mut self, len: usize, get: impl Fn(usize, usize, usize) -> I, out: &mut Vec<u8>) {
         self.start(out);
         let mut from = 0;
         while from < len {
@@ -1575,10 +1622,7 @@ impl Encoder {
             let to = len.min(from + 1152 * self.chunk);
             let before = self.input.end();
             for ch in 0..self.channels() {
-                let x = (from..to).map(|i| {
-                    let v = get(ch, i);
-                    if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
-                });
+                let x = get(ch, from, to).map(|v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
                 match &mut self.convert {
                     Some(c) => c.take(ch, x),
                     None => self.input.pcm[ch].extend(x),
@@ -1590,7 +1634,7 @@ impl Encoder {
             self.samples += (self.input.end() - before) as u64;
             from = to;
             while self.input.end() >= CENTRE + 1152 * (self.first + self.chunk + self.look - 1) + NEED {
-                self.advance(self.chunk + self.look, false, out);
+                self.advance_pooled(self.chunk + self.look, false, out);
             }
         }
     }
@@ -1613,7 +1657,7 @@ impl Encoder {
         let more = end.saturating_sub(self.input.end());
         self.input.pcm.iter_mut().for_each(|x| x.resize(x.len() + more, 0.0));
         while left(self) > 0 {
-            self.advance(left(self), true, out);
+            self.advance_pooled(left(self), true, out);
         }
         debug_assert!(self.heads.is_empty());
         let header = self.info(true);
@@ -1699,12 +1743,9 @@ impl Encoder {
             attacks.push(self.windows[0].attack);
             attacks.push(self.windows[1].attack);
         }
-        for i in 0..2 * n {
-            attacks.push(model.detect_attack(
-                slice(0, i + 2, model::SHORT_REACH),
-                stereo.then(|| slice(1, i + 2, model::SHORT_REACH)),
-            ));
-        }
+        attacks.extend(parallel(2 * n, self.threads, |i| {
+            model.detect_attack(slice(0, i + 2, model::SHORT_REACH), stereo.then(|| slice(1, i + 2, model::SHORT_REACH)))
+        }));
         // Step 2: compute block types for all `n` frames.
         let blocks: Vec<[Block; 2]> = (0..n)
             .map(|i| [1, 2].map(|k| model.block(&mut self.listener, attacks[2 * i + k], attacks[2 * i + k + 1])))
@@ -1807,9 +1848,11 @@ impl Encoder {
         (frames, pending_fb)
     }
 
+    /// What the model hears in `n` frames from frame `f`. Takes the fields that it needs, so that the filterbank
+    /// can run beside it.
     #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-    fn listen(&mut self, f: usize, n: usize) -> Vec<Frame> {
-        let (model, input, stereo) = (&self.model, &self.input, self.shared.channels == 2);
+    #[allow(clippy::too_many_arguments)]
+    fn listen(model: &Model, input: &Input, stereo: bool, threads: usize, listener: &mut model::State, windows: &mut Vec<model::Windows>, f: usize, n: usize) -> Vec<Frame> {
         let slice = |ch: usize, g: usize, reach: (usize, usize)| -> &[f32] {
             input.at(ch, CENTRE + 1152 * f + 576 * g - 576 - reach.0, reach.0 + reach.1)
         };
@@ -1817,22 +1860,19 @@ impl Encoder {
             model.short(slice(0, g, model::SHORT_REACH), stereo.then(|| slice(1, g, model::SHORT_REACH)), exact, atk, scratch)
         };
         let mut attacks = Vec::with_capacity(2 * n + 2);
-        let initial = self.windows.is_empty();
+        let initial = windows.is_empty();
         if initial {
             attacks.push(false);
             attacks.push(false);
         } else {
-            attacks.push(self.windows[0].attack);
-            attacks.push(self.windows[1].attack);
+            attacks.push(windows[0].attack);
+            attacks.push(windows[1].attack);
         }
-        for i in 0..2 * n {
-            attacks.push(model.detect_attack(
-                slice(0, i + 2, model::SHORT_REACH),
-                stereo.then(|| slice(1, i + 2, model::SHORT_REACH)),
-            ));
-        }
+        attacks.extend(parallel(2 * n, threads, |i| {
+            model.detect_attack(slice(0, i + 2, model::SHORT_REACH), stereo.then(|| slice(1, i + 2, model::SHORT_REACH)))
+        }));
         let blocks: Vec<[Block; 2]> = (0..n)
-            .map(|i| [1, 2].map(|k| model.block(&mut self.listener, attacks[2 * i + k], attacks[2 * i + k + 1])))
+            .map(|i| [1, 2].map(|k| model.block(listener, attacks[2 * i + k], attacks[2 * i + k + 1])))
             .collect();
         let mut need_exact = vec![false; 2 * n + 2];
         for (i, b) in blocks.iter().enumerate() {
@@ -1850,22 +1890,22 @@ impl Encoder {
 
         if initial {
             let mut scratch = PsyScratch::default();
-            self.windows.push(short_one(0, need_exact[0], false, &mut scratch));
-            self.windows.push(short_one(1, need_exact[1], false, &mut scratch));
+            windows.push(short_one(0, need_exact[0], false, &mut scratch));
+            windows.push(short_one(1, need_exact[1], false, &mut scratch));
         }
-        if self.threads <= 1 {
+        if threads <= 1 {
             let mut scratch = PsyScratch::default();
             for i in 0..2 * n {
-                self.windows.push(short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch));
+                windows.push(short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch));
             }
         } else {
-            self.windows.extend(parallel(2 * n, self.threads, |i| {
+            windows.extend(parallel(2 * n, threads, |i| {
                 let mut scratch = PsyScratch::default();
                 short_one(i + 2, need_exact[i + 2], attacks[i + 2], &mut scratch)
             }));
         }
-        let w = &self.windows;
-        let mut granules = if self.threads <= 1 {
+        let w = &windows;
+        let mut granules = if threads <= 1 {
             let mut scratch = PsyScratch::default();
             (0..2 * n)
                 .map(|i| {
@@ -1880,7 +1920,7 @@ impl Encoder {
                 .collect::<Vec<_>>()
                 .into_iter()
         } else {
-            parallel(2 * n, self.threads, |i| {
+            parallel(2 * n, threads, |i| {
                 let mut scratch = PsyScratch::default();
                 model.granule(
                     slice(0, i + 1, model::LONG_REACH),
@@ -1895,12 +1935,23 @@ impl Encoder {
         let frames = (0..n)
             .map(|i| {
                 let gr = [granules.next().unwrap(), granules.next().unwrap()];
-                let quiet = model.quiet(&mut self.listener, gr[0].loud.max(gr[1].loud));
+                let quiet = model.quiet(listener, gr[0].loud.max(gr[1].loud));
                 Frame { gr, blocks: blocks[i], quiet }
             })
             .collect();
-        self.windows.drain(..2 * n);
+        windows.drain(..2 * n);
         frames
+    }
+
+    /// `advance` on the threads of the pool, where there is one.
+    fn advance_pooled(&mut self, left: usize, last: bool, out: &mut Vec<u8>) {
+        #[cfg(feature = "rayon")]
+        if let Some(pool) = self.pool.take() {
+            pool.install(|| self.advance(left, last, out));
+            self.pool = Some(pool);
+            return;
+        }
+        self.advance(left, last, out)
     }
 
     /// Encodes one chunk. `left`: frames that the input covers.
@@ -1911,12 +1962,41 @@ impl Encoder {
         let have = self.ahead.len();
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let (psy, pending_fb) = self.listen(first + have, known - have);
+        // The filterbank needs only the input, so it runs beside the model: each start of the threads costs time.
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-        let psy = self.listen(first + have, known - have);
+        let (psy, subbands) = {
+            let (shared, model, input, threads) = (&self.shared, &self.model, &self.input, self.threads);
+            let (listener, windows) = (&mut self.listener, &mut self.windows);
+            let (f0, n) = (first + have, known - have);
+            let n_gr = if n == 0 { 0 } else { 2 * n + 1 };
+            let old = core::mem::take(&mut self.old);
+            let (psy, (subbands, ())) = both(
+                threads,
+                || Self::listen(model, input, shared.channels == 2, threads, listener, windows, f0, n),
+                || {
+                    both(
+                        threads,
+                        || {
+                            parallel(n_gr * shared.channels, threads, |k| {
+                                let (ch, g) = (k / n_gr, k % n_gr);
+                                let mut s = [[0.0f32; 18]; 32];
+                                shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
+                                s
+                            })
+                        },
+                        move || drop(old),
+                    )
+                },
+            );
+            (psy, subbands)
+        };
         let surges = self.shared.surges(&mut self.before, &psy);
-        let (shared, input, lowest) = (&self.shared, &self.input, self.lowest);
+        let (shared, lowest) = (&self.shared, self.lowest);
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        let input = &self.input;
         if !psy.is_empty() {
             let n_gr = 2 * psy.len() + 1;
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
             let f0 = first + have;
             let channels = shared.channels;
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -2041,19 +2121,18 @@ impl Encoder {
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
             let used_gpu = false;
             if !used_gpu {
-                let subbands: Vec<Vec<Subbands>> = (0..channels)
-                    .map(|ch| {
-                        parallel(n_gr, self.threads, |g| {
-                            let mut s = [[0.0f32; 18]; 32];
-                            shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
-                            s
-                        })
-                    })
-                    .collect();
+                // all granules of the first channel, then those of the second
+                #[cfg(all(feature = "apple", target_vendor = "apple"))]
+                let subbands: Vec<Subbands> = parallel(n_gr * channels, self.threads, |k| {
+                    let (ch, g) = (k / n_gr, k % n_gr);
+                    let mut s = [[0.0f32; 18]; 32];
+                    shared.bank.subbands(input.at(ch, BASE + (2 * f0 + g) * LINES, LINES + 480), &mut s);
+                    s
+                });
                 self.ahead.extend(parallel(psy.len(), self.threads, |i| {
-                    let sb0 = &subbands[0][2 * i..2 * i + 3];
+                    let sb0 = &subbands[2 * i..2 * i + 3];
                     if channels == 2 {
-                        shared.analyze(&[sb0, &subbands[1][2 * i..2 * i + 3]], &psy[i], &surges[i], lowest)
+                        shared.analyze(&[sb0, &subbands[n_gr + 2 * i..n_gr + 2 * i + 3]], &psy[i], &surges[i], lowest)
                     } else {
                         shared.analyze(&[sb0], &psy[i], &surges[i], lowest)
                     }
@@ -2067,11 +2146,16 @@ impl Encoder {
             Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
             _ => self.variable(chunk, known),
         };
-        let mut bodies = parallel(chunk, self.threads, |i| {
-            let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
-            self.shared.write(&self.ahead[i], &levels[i], &mut w);
-            w.bytes
-        });
+        let written = core::mem::take(&mut self.bodies);
+        let mut bodies = if written.len() == chunk && chunk > 0 {
+            written
+        } else {
+            parallel(chunk, self.threads, |i| {
+                let mut w = BitWriter::with_capacity(levels[i].point.bytes + 8);
+                self.shared.write(&self.ahead[i], &levels[i], &mut w);
+                w.bytes
+            })
+        };
         let mut bytes = 0;
         for (i, (body, l)) in bodies.iter_mut().zip(&mut levels).enumerate() {
             bytes += self.place(i, body, l);
@@ -2097,7 +2181,17 @@ impl Encoder {
         self.crc = crate::info::crc16(self.crc, &out[from..]);
         self.bytes += (out.len() - from) as u64;
         self.data.drain(..used);
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        if self.threads > 1 {
+            self.old.0.extend(self.ahead.drain(..chunk));
+            self.old.1.append(&mut levels);
+        }
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
         self.ahead.drain(..chunk);
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        if self.threads <= 1 {
+            self.ahead.drain(..chunk);
+        }
         self.psy.drain(..chunk);
         self.surge.drain(..chunk);
         // the short windows reach back furthest, but those of the granules before are kept
@@ -2236,18 +2330,26 @@ impl Encoder {
             #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
             {
                 let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
-                return parallel(chunk, threads, |i| {
+                // The level is final here, so its bits are written at once: a start of the threads only for
+                // that costs more than the writing.
+                let (levels, bodies) = parallel(chunk, threads, |i| {
                     let short = ahead[i].blocks.iter().filter(|&&b| b == Block::Short).count();
                     let (mut p, mut step) = (price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32), 1.1);
                     loop {
                         let l = shared.level(&ahead[i], p, true);
                         if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
-                            return l;
+                            let mut w = BitWriter::with_capacity(l.point.bytes + 8);
+                            shared.write(&ahead[i], &l, &mut w);
+                            return (l, w.bytes);
                         }
                         p = if p < 1e6 * price { p * step } else { DEAR };
                         step *= 1.05;
                     }
-                });
+                })
+                .into_iter()
+                .unzip();
+                self.bodies = bodies;
+                return levels;
             }
         }
         let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
@@ -2407,25 +2509,23 @@ impl Encoder {
             });
         };
         let guesses = |a: &Analysis, bias: f32, near: Option<usize>| -> Vec<Point> {
-            let mut pts: Vec<Point> = a.guess
-                .iter()
-                .enumerate()
-                .skip(a.lowest)
-                .filter(|&(level, _)| level == LEVELS - 1 || near.is_none_or(|n| n.abs_diff(level) <= 5))
-                .map(|(level, g)| {
+            let mut pts: Vec<Point> = Vec::with_capacity(LEVELS); // the filter hides the number, and growing is slow
+            pts.extend(a.guess.iter().enumerate().skip(a.lowest).filter(|&(level, _)| level == LEVELS - 1 || near.is_none_or(|n| n.abs_diff(level) <= 5)).map(
+                |(level, g)| {
                     let bits = if level == LEVELS - 1 { 0.0 } else { g.bits + bias };
                     Point { level, bytes: bits.max(0.0) as usize / 8, distortion: g.distortion }
-                })
-                .collect();
+                },
+            ));
             prune_points(&mut pts);
             pts
         };
         let mut points: Vec<Vec<Point>> = self.ahead.iter().map(|a| guesses(a, self.bias, None)).collect();
+        let mut rows = core::mem::take(&mut self.rows);
         let mut chosen: Vec<usize>;
         let mut round = 0;
         let mut tried: Vec<Vec<Level>> = (0..chunk).map(|_| Vec::new()).collect();
         loop {
-            chosen = allocate(&points, &capacity, self.held, reservoir);
+            chosen = allocate(&points, &capacity, self.held, reservoir, &mut rows);
             let mut want: Vec<usize> = points.iter().zip(&chosen).map(|(p, &c)| p[c].level).collect();
             if round < 2 {
                 // frames that could use more bits than expected: extend existing analysis down to lowest = 0 in-place
@@ -2530,18 +2630,19 @@ impl Encoder {
             }
         }
         let mut levels: Vec<usize> = points.iter().zip(&chosen).map(|(p, &c)| p[c].level).collect();
+        let mut unused: Vec<Level> = Vec::new();
         let picks = {
             // The estimated lookahead remains in points[chunk..]. For the frames
             // being written, offer the allocator only actual, measured choices.
             let paths: Vec<_> = tried.iter().enumerate().map(|(i, t)| combinations(t, levels[i], &mut points[i])).collect();
-            let selected = allocate(&points, &capacity, self.held, reservoir);
+            let selected = allocate(&points, &capacity, self.held, reservoir, &mut rows);
             tried.into_iter().enumerate().map(|(i, mut t)| {
                 let path = paths[i][selected[i]];
                 let point = points[i][selected[i]];
                 levels[i] = point.level;
                 let n = 2 * shared.channels;
                 let p0 = path[0];
-                if path[1..n].iter().all(|&p| p == p0) {
+                let level = if path[1..n].iter().all(|&p| p == p0) {
                     let mut lvl = t.swap_remove(p0);
                     lvl.point = point;
                     lvl
@@ -2549,15 +2650,21 @@ impl Encoder {
                     let ms = t[p0].ms;
                     let choice = (0..n).map(|k| core::mem::take(&mut t[path[k]].choice[k])).collect();
                     Level { ms, point, choice }
+                };
+                if threads > 1 {
+                    unused.append(&mut t); // freed later, beside other work
                 }
+                level
             }).collect()
         };
+        self.old.1.append(&mut unused);
         levels.sort_unstable();
         #[cfg(feature = "tune")]
         if std::env::var("LEVELS").is_ok() {
             eprintln!("levels {:?}", [0, 5, 25, 50, 75, 95, 100].map(|p| levels[(levels.len() - 1) * p / 100]));
         }
         self.lowest = levels[known / 20].saturating_sub(2);
+        self.rows = rows;
         picks
     }
 }
