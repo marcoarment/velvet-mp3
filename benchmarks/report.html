@@ -258,6 +258,11 @@
         justify-content: space-between;
         white-space: nowrap;
       }
+      .tip small {
+        display: block;
+        margin-top: 3px;
+        font-size: 11px;
+      }
       .tip b {
         color: var(--ink);
       }
@@ -794,6 +799,21 @@
           .join("");
         keys.forEach((m) => plot($("plot-" + m), m, 217));
       }
+      // Match measured points at the displayed precision, including the
+      // nearly identical file rates of the size-matched music encodes.
+      const stopKey = (r) => (music ? Math.round(r.kbps * 10) : r.setting);
+      function musicRow(line, point, k) {
+        const measured = line.find((r) => stopKey(r) === stopKey(point));
+        if (measured) return measured;
+        // Read the drawn segment at the cursor. Never extend a line past its ends.
+        const rate = point.kbps;
+        const i = line.findIndex((r) => r.kbps > rate);
+        if (i <= 0) return null;
+        const right = line[i];
+        const left = line[i - 1];
+        const t = (rate - left.kbps) / (right.kbps - left.kbps);
+        return { codec: left.codec, [k]: left[k] + t * (right[k] - left[k]), estimated: true };
+      }
       function plot(host, k, height) {
         const w = host.clientWidth;
         const list = points.filter((r) => r[k] != null);
@@ -904,9 +924,11 @@
           }
         }
         const drawn = [];
+        const lines = [];
         for (const c of visible.slice().reverse()) {
           const line = list.filter((r) => r.codec === c).sort((a, b) => axisValue(a) - axisValue(b));
           if (!line.length) continue;
+          lines.push(line);
           const coords = line.map((r) => ({ r, px: x(axisValue(r)), py: y(r[k]) }));
           drawn.push(...coords);
           const color = "var(--" + c + ")",
@@ -948,17 +970,18 @@
           tip = host.lastChild,
           cursor = svg.querySelector(".cursor");
         drawn.sort((a, b) => a.px - b.px);
-        const stops = music ? drawn : drawn.filter((p, i) => !i || p.px !== drawn[i - 1].px);
+        const stops = drawn.filter((p, i) => !i || stopKey(p.r) !== stopKey(drawn[i - 1].r));
         let index = 0;
         function show(i) {
           index = Math.max(0, Math.min(i, stops.length - 1));
           const p = stops[index];
           const selectedRows = music
-            ? [p.r]
-            : list.filter((r) => r.setting === p.r.setting).sort((a, b) => y(a[k]) - y(b[k]));
+            ? lines.map((line) => musicRow(line, p.r, k)).filter(Boolean)
+            : list.filter((r) => r.setting === p.r.setting);
+          selectedRows.sort((a, b) => y(a[k]) - y(b[k]));
           tip.innerHTML =
             "<b>" +
-            (music ? preset(p.r) + " · " + fmt(p.r.kbps) + " actual" : p.r.setting + " kbps") +
+            (music ? fmt(p.r.kbps) + " kbps actual" : p.r.setting + " kbps") +
             "</b>" +
             selectedRows
               .map(
@@ -967,11 +990,14 @@
                   r.codec +
                   ')">' +
                   label(r.codec) +
+                  (music && !r.estimated ? " " + preset(r) : "") +
                   "</span><b>" +
+                  (r.estimated ? "≈" : "") +
                   value(r, k) +
                   "</b></div>",
               )
-              .join("");
+              .join("") +
+            (selectedRows.some((r) => r.estimated) ? "<small>≈ Interpolated between points</small>" : "");
           tip.hidden = false;
           tip.style.left =
             Math.max(
@@ -991,8 +1017,7 @@
         }
         function locate(event) {
           const rect = svg.getBoundingClientRect();
-          const distance = (p) =>
-            Math.hypot(p.px - (event.clientX - rect.left), music ? p.py - (event.clientY - rect.top) : 0);
+          const distance = (p) => Math.abs(p.px - (event.clientX - rect.left));
           show(stops.reduce((best, p, i) => (distance(p) < distance(stops[best]) ? i : best), 0));
         }
         svg.onpointermove = locate;
