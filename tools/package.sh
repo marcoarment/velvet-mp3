@@ -37,9 +37,7 @@ macos)
     strip -x "$out/lib/libvelvetmp3.dylib"
     strip -S "$out/lib/libvelvetmp3.a" 2>/dev/null
     # Stripping breaks the signature that arm64 requires.
-    set -- --sign -
-    [ -z "$CODESIGN_IDENTITY" ] || set -- --sign "$CODESIGN_IDENTITY" --options runtime --timestamp
-    codesign --force "$@" "$out/bin/velvetmp3" "$out/lib/libvelvetmp3.dylib"
+    codesign --force --sign - "$out/bin/velvetmp3" "$out/lib/libvelvetmp3.dylib"
     private=
     ;;
 linux-*)
