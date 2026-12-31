@@ -102,7 +102,7 @@ jobs:
           git add Package.swift
           git commit -m "Release $version"
           git tag "v$version"
-          gh release create "v$version" --draft --title "Velvet MP3 $version" --generate-notes dist/*.tar.gz dist/*.zip
+          gh release create "v$version" --draft --target main --title "Velvet MP3 $version" --generate-notes dist/*.tar.gz dist/*.zip
           git push --atomic origin HEAD:main "v$version"
           gh release edit "v$version" --draft=false
       - uses: actions/upload-artifact@v4
