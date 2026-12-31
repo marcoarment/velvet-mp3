@@ -1,83 +1,148 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Velvet MP3</title>
+<meta name="description" content="Encode audio as MP3 in your browser, compare it with the original and download the result. Your audio stays on your device.">
+<title>Browser encoder · Velvet MP3</title>
+<link rel="icon" href="data:,">
 <style>
-:root { color-scheme: light dark; --ink: light-dark(#1c1b19, #eceae4); --soft: light-dark(#6a675f, #9d998f); --line: light-dark(#dcd8ce, #3a3833);
-  --paper: light-dark(#faf8f3, #191816); --card: light-dark(#fff, #22211e); --accent: light-dark(#a33c12, #f0915f); }
+:root {
+  --link-color: #ad2111;
+  color: #222;
+  background: white;
+  font: 18px/1.55 "Avenir Next", "Helvetica Neue", Arial, sans-serif;
+  accent-color: #a62113;
+}
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
-main { max-width: 46rem; margin: 0 auto; padding: 2.5rem 1rem 4rem; }
-h1 { font-size: 1.6rem; margin: 0; letter-spacing: -.01em; }
-h2 { font-size: 1.05rem; margin: 0 0 .75rem; }
-p { margin: .25rem 0 1rem; color: var(--soft); max-width: 38rem; }
-section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1.1rem 1.2rem; margin-top: 1rem; }
-#drop { border: 1.5px dashed var(--soft); border-radius: 8px; margin-top: 1rem; text-align: center; padding: 2rem 1rem; cursor: pointer; }
-#drop.over, #drop:focus-within { border-color: var(--accent); }
-input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.row { display: flex; flex-wrap: wrap; gap: .6rem .9rem; align-items: center; }
-select, button { font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: .4rem .7rem; }
-button { cursor: pointer; }
-button:disabled { opacity: .45; cursor: default; }
-button.main { background: var(--accent); border-color: var(--accent); color: var(--paper); }
-button[aria-pressed=true] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-progress, input[type=range] { width: 100%; accent-color: var(--accent); }
-.small { font-size: .88rem; color: var(--soft); font-variant-numeric: tabular-nums; }
-a { color: var(--accent); }
+body { margin: 0; }
+.wrap { max-width: 660px; padding: 0 20px; margin: auto; }
+header { background: var(--link-color); color: #fff; padding: 24px 0 22px; }
+.brand { font-size: 30px; line-height: 1.3; }
+nav { margin-top: 6px; font-size: 15px; }
+main.wrap { padding-block: 34px; }
+h1, h2 { font-size: 1.5em; font-weight: 500; color: black; line-height: 1.25; margin: 0 0 .6em; }
+p { margin: .75em 0; }
+button, input, select { font: inherit; font-size: 16px; max-width: 100%; }
+button, select, ::file-selector-button { padding: .3em .65em; min-height: 40px; }
+button, label, select, input, summary, ::file-selector-button { cursor: pointer; touch-action: manipulation; }
+button:disabled { cursor: default; }
+nav button { background: none; border: 0; padding: 0; font: inherit; color: inherit; min-height: 32px; }
+a, summary { color: var(--link-color); }
+nav button:hover { text-decoration: underline; }
+.muted { font-size: .85em; color: #666; }
+#drop, #settings, #listen, #abx { margin: 1.5em 0; }
+#drop.over { outline: 2px dashed var(--link-color); outline-offset: 8px; }
+input[type=file], progress, input[type=range] { display: block; width: 100%; }
+input[type=range] { min-height: 40px; margin: 0; }
+#name, #result, #sources button { overflow-wrap: anywhere; }
+#name:empty, #result:empty, #other-error:empty { display: none; }
+[role=alert] { color: #a31206; }
+#settings label, #abx label { display: flex; align-items: center; gap: 10px; margin: .75em 0; width: fit-content; max-width: 100%; }
+select { min-width: 0; }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: .75em 0; }
+#sources button, button[data-play] { flex: 1; min-height: 48px; padding: 6px; }
+button[aria-pressed=true] { outline: 2px solid var(--link-color); outline-offset: 1px; font-weight: bold; }
+#play { min-width: 75px; }
+#time { font-variant-numeric: tabular-nums; }
+#other { margin-top: .4em; }
+dialog { color: #222; border: 1px solid #aaa; max-width: min(560px, 94vw); max-height: 88dvh; font-size: 16px; padding: 22px; }
+dialog .close { float: right; }
+dialog li { margin: .65em 0; }
+dialog ol { padding-left: 1.25em; }
+pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 [hidden] { display: none !important; }
+@media (max-width: 560px) {
+  :root { font-size: 16px; }
+  header { padding: 16px 0 12px; }
+  nav button { min-height: 40px; }
+  main.wrap { padding-block: 24px; }
+  button, select, ::file-selector-button { min-height: 44px; }
+  #sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #sources button:first-child:nth-last-child(odd) { grid-column: 1/-1; }
+}
 </style>
 </head>
 <body>
-<main>
-<h1>Velvet MP3</h1>
-<p>An MP3 encoder that runs in this page. Your audio stays on your device.</p>
-<nav class="small"><a href="https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr">Quality graphs</a> · <a href="https://marcoarment.github.io/velvet-mp3-comparisons/">Blind listening test</a></nav>
-
-<label id="drop" class="row" style="justify-content:center"><input type="file" id="file" accept="audio/*,.wav,.flac,.m4a,.aif,.aiff">
-<span id="name">Drop an audio file here, or click to choose one. Lossless is best.</span></label>
-
-<section id="settings" hidden>
-<div class="row">
-<label>Mode <select id="mode"><option value="cbr">Constant bitrate</option><option value="abr">Average bitrate</option><option value="vbr">Constant quality (VBR)</option></select></label>
-<label id="value-label"><span id="value-name">Bitrate</span> <select id="value"></select></label>
-<button class="main" id="encode">Encode</button>
+<header>
+  <div class="wrap">
+    <div class="brand">Velvet MP3</div>
+    <nav><button id="how">How it works</button> · <button id="credits">Codecs &amp; licenses</button></nav>
+  </div>
+</header>
+<main class="wrap">
+<h1>Browser encoder</h1>
+<p>Convert a file to MP3, listen to it alongside the original and download the result.</p>
+<p class="muted">
+  <a href="https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr">Quality graphs</a> ·
+  <a href="https://marcoarment.github.io/velvet-mp3-comparisons/">Blind listening test</a>
+</p>
+<div id="drop">
+  <p><input type="file" id="file" aria-label="Choose an audio file" accept="audio/*,video/mp4,.mp4,.wav,.flac,.aif,.aiff,.m4a,.mp3,.ogg,.opus,.aac,.webm"></p>
+  <p class="muted" id="formats">Choose or drop a WAV, FLAC, AIFF, MP3, M4A or MP4 file. AAC and Apple Lossless (ALAC) are supported. Lossless audio works best.</p>
+  <p id="name" class="muted" role="status"></p>
 </div>
-<progress id="progress" value="0" max="1" hidden></progress>
-<p class="small" id="result" style="margin:.8rem 0 0" role="status"></p>
+<section id="settings" aria-label="Encoding settings">
+  <label>Mode <select id="mode"><option value="cbr">Constant bitrate</option><option value="abr">Average bitrate</option><option value="vbr">Constant quality (VBR)</option></select></label>
+  <label><span id="value-name">Bitrate</span> <select id="value"></select></label>
+  <button id="encode" disabled>Encode</button>
+  <progress id="progress" value="0" max="1" hidden aria-label="Encoding progress"></progress>
+  <p id="result" role="status"></p>
 </section>
+<p class="muted">Your audio stays on this device.</p>
 
 <section id="listen" hidden>
-<h2>Compare</h2>
-<div class="row" id="sources"></div>
-<div class="row" style="margin-top:.8rem">
-<button id="play">Play</button>
-<span class="small" id="time">0:00</span>
-<label class="small">Loop <select id="loop"><option value="0">everything</option><option value="3">3 s from here</option><option value="8">8 s from here</option></select></label>
-<label class="small"><input type="file" id="other" accept="audio/*,.mp3"><u style="cursor:pointer">Add another encoder's file</u></label>
-</div>
-<input type="range" id="seek" min="0" max="1" step="any" value="0" aria-label="Position">
+  <h2>Compare</h2>
+  <div class="row" id="sources"></div>
+  <div class="row">
+    <button id="play">Play</button>
+    <span class="muted" id="time"></span>
+    <label>Loop <select id="loop"><option value="0">everything</option><option value="3">3 s from here</option><option value="8">8 s from here</option></select></label>
+  </div>
+  <input type="range" id="seek" min="0" max="1" step="any" value="0" aria-label="Position">
+  <label class="muted">Add another encoder’s file
+    <input type="file" id="other" accept="audio/*,video/mp4,.mp4,.wav,.flac,.aif,.aiff,.m4a,.mp3,.ogg,.opus,.aac,.webm">
+  </label>
+  <p id="other-error" role="alert"></p>
 </section>
 
 <section id="abx" hidden>
-<h2>Blind test</h2>
-<p>X is one of the two, at random. Listen as often as you like, then say which.</p>
-<div class="row">
-<label>A <select id="a"></select></label> <label>B <select id="b"></select></label>
-<button id="start">Start over</button>
-</div>
-<div class="row" style="margin-top:.8rem">
-<button data-play="a">Hear A</button><button data-play="b">Hear B</button><button data-play="x">Hear X</button>
-<button data-say="a" class="main">X is A</button><button data-say="b" class="main">X is B</button>
-</div>
-<p class="small" id="score" style="margin:.8rem 0 0" role="status"></p>
+  <h2>Blind test</h2>
+  <p>X is a random choice of A or B. Listen as often as you like, then pick the version that matches X.</p>
+  <label>A <select id="a"></select></label>
+  <label>B <select id="b"></select></label>
+  <div class="row">
+    <button data-play="a">Hear A</button><button data-play="b">Hear B</button><button data-play="x">Hear X</button>
+  </div>
+  <div class="row">
+    <button data-say="a">X is A</button><button data-say="b">X is B</button><button id="start">Start over</button>
+  </div>
+  <p class="muted" id="score" role="status"></p>
 </section>
 </main>
+
+<dialog id="guide">
+  <form method="dialog"><button class="close">Close</button></form>
+  <h2>How it works</h2>
+  <ol>
+    <li><b>Choose a file.</b> Use unprotected mono or stereo audio. For MP4 video, the encoder reads the audio track. Raw AAC, Ogg, Opus and WebM support depends on your browser.</li>
+    <li><b>Choose a mode.</b> Constant bitrate uses a fixed rate. Average bitrate lets the rate vary around a target. Constant quality (VBR) adjusts the rate to the audio, with 0 giving the highest quality.</li>
+    <li><b>Encode and save.</b> Select Encode, then use the download link to save the MP3.</li>
+    <li><b>Compare.</b> Switch between versions during playback or add another encoder’s file. Use the blind test to see if you can tell them apart.</li>
+  </ol>
+</dialog>
+<dialog id="notices">
+  <form method="dialog"><button class="close">Close</button></form>
+  <h2>Codecs &amp; licenses</h2>
+  <p><a href="https://github.com/marcoarment/velvet-mp3">Velvet MP3</a> runs locally in WebAssembly. The encoder is available under CC0 or 0BSD.</p>
+  <p>If the browser cannot decode MP3 or AAC-LC or ALAC tracks in M4A or MP4, the page tries a local copy of Symphonia 0.5.5.
+  <a href="https://github.com/marcoarment/velvet-mp3-comparisons/tree/74cc28fd66ef524c042d1c75824324aa1f4cbd18/decoder">Decoder source and build manifest</a></p>
+  <details><summary>Third-party notices and licenses</summary><pre><!--INPUT_NOTICES--></pre></details>
+</dialog>
 <script>
 const $ = (id) => document.getElementById(id);
 const KBPS = [320, 256, 224, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32];
+const INPUT_WORKER = /*INPUT_WORKER*/"";
 const WORKER = /*WORKER*/"";
 const WASM = /*WASM*/"";
 const bytes = Uint8Array.from(atob(WASM), (c) => c.charCodeAt(0));
@@ -93,7 +158,7 @@ function result(url, ...nodes) {
   $("result").replaceChildren(...nodes);
 }
 
-/** WAV files are read here, so that their sample rate survives. Everything else goes to the browser. */
+/** Read PCM WAV directly to preserve the original sample rate. */
 function wav(buffer) {
   const v = new DataView(buffer), id = (p) => String.fromCharCode(...new Uint8Array(buffer, p, 4));
   if (buffer.byteLength < 44 || id(0) !== "RIFF" || id(8) !== "WAVE") return null;
@@ -116,13 +181,34 @@ function wav(buffer) {
   return null;
 }
 
-async function read(file) {
+async function decodeFallback(buffer) {
+  const url = URL.createObjectURL(new Blob([INPUT_WORKER], { type: "text/javascript" }));
+  let decoder;
+  try {
+    decoder = new Worker(url);
+    return await new Promise((resolve, reject) => {
+      decoder.onmessage = ({ data }) => data.error ? reject(new Error(data.error)) : resolve(data);
+      decoder.onerror = () => reject(new Error("The audio decoder failed."));
+      decoder.postMessage(buffer, [buffer]);
+    });
+  } finally {
+    decoder?.terminate();
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function read(file, context) {
   const buffer = await file.arrayBuffer();
   const w = wav(buffer);
   if (w) return w;
-  // at 48 kHz unless the browser is told otherwise; 44.1 kHz is more likely right for music
-  const d = await new OfflineAudioContext(2, 1, 44100).decodeAudioData(buffer);
-  return { rate: d.sampleRate, pcm: Array.from({ length: d.numberOfChannels }, (_, c) => d.getChannelData(c)) };
+  try {
+    context ??= new OfflineAudioContext(2, 1, 44100);
+    const d = await context.decodeAudioData(buffer);
+    return { rate: d.sampleRate, pcm: Array.from({ length: d.numberOfChannels }, (_, c) => d.getChannelData(c)) };
+  } catch {
+    // Web Audio may detach the input even when it fails. Only reread the file on failure.
+    return decodeFallback(await file.arrayBuffer());
+  }
 }
 
 function toBuffer({ rate, pcm }) {
@@ -156,8 +242,9 @@ function lag(x, y, most = 3000) {
   return best;
 }
 
-async function add(name, b, fixed) {
+async function add(name, b, fixed, original = source) {
   let buffer = await resampled(b);
+  if (original !== source) return;
   if (sources.length) {
     const d = lag(sources[0].buffer.getChannelData(0), buffer.getChannelData(0));
     if (d) {
@@ -287,34 +374,66 @@ $("mode").onchange = () => {
 };
 $("mode").onchange();
 
+for (const [button, dialog] of [["how", "guide"], ["credits", "notices"]]) {
+  $(button).onclick = () => {
+    if (playing) $("play").click();
+    $(dialog).showModal();
+  };
+}
+
+let selection = 0;
 async function open(file) {
   if (!file) return;
+  const ticket = ++selection;
+  ++job;
+  stop();
+  source = null;
+  sources = [];
+  current = offset = 0;
+  $("listen").hidden = $("abx").hidden = $("progress").hidden = true;
+  $("formats").hidden = true;
+  $("encode").disabled = true;
+  $("other").value = $("other-error").textContent = "";
+  result("");
   try {
-    if (playing) stop();
     audio ??= new AudioContext();
     $("name").textContent = `Reading ${file.name}…`;
     const s = await read(file);
+    if (ticket !== selection) return;
     if (s.pcm.length > 2) s.pcm.length = 2;
     if (!s.pcm[0].length) throw new Error("no samples");
     source = { ...s, name: file.name };
-    sources = [];
-    current = offset = 0;
     await add("Original", toBuffer(s), "original");
+    if (ticket !== selection) return;
     $("name").textContent = `${file.name}: ${clock(s.pcm[0].length / s.rate)}, ${s.rate / 1000} kHz, ${s.pcm.length === 1 ? "mono" : "stereo"}`;
-    $("settings").hidden = false;
-    result("");
+    $("encode").disabled = false;
   } catch (e) {
-    $("name").textContent = `Cannot read ${file.name}. Try a WAV file.`;
+    if (ticket !== selection) return;
+    $("formats").hidden = false;
+    $("name").textContent = `Cannot read ${file.name}. Choose an unprotected file with a supported audio track.`;
     console.error(e);
   }
 }
 $("file").onchange = (e) => open(e.target.files[0]);
-$("drop").ondragover = (e) => { e.preventDefault(); $("drop").classList.add("over"); };
-$("drop").ondragleave = () => $("drop").classList.remove("over");
-$("drop").ondrop = (e) => { e.preventDefault(); $("drop").classList.remove("over"); open(e.dataTransfer.files[0]); };
+document.ondragover = (e) => { e.preventDefault(); $("drop").classList.toggle("over", !$("other").parentElement.contains(e.target)); };
+document.ondragleave = () => $("drop").classList.remove("over");
+document.ondrop = (e) => {
+  e.preventDefault();
+  $("drop").classList.remove("over");
+  if (!e.dataTransfer.files.length) return;
+  const target = $("other").parentElement.contains(e.target) ? $("other") : $("file");
+  target.files = e.dataTransfer.files;
+  target.dispatchEvent(new Event("change"));
+};
 $("other").onchange = async (e) => {
-  const f = e.target.files[0];
-  if (f) try { await add(f.name, toBuffer(await read(f)), "other"); } catch { result("", `Cannot read ${f.name}.`); }
+  const f = e.target.files[0], original = source;
+  if (!f) return;
+  $("other-error").textContent = "";
+  try {
+    await add(f.name, toBuffer(await read(f)), "other", original);
+  } catch {
+    if (original === source) $("other-error").textContent = `Cannot read ${f.name}.`;
+  }
 };
 
 $("encode").onclick = () => {
@@ -331,12 +450,18 @@ $("encode").onclick = () => {
     $("progress").hidden = true;
     if (d.error) return void result("", d.error);
     const seconds = from.pcm[0].length / from.rate, name = from.name.replace(/\.[^.]*$/, "") + ".mp3";
-    const url = URL.createObjectURL(new Blob([d.mp3], { type: "audio/mpeg" }));
+    const encoded = new Blob([d.mp3], { type: "audio/mpeg" });
+    const url = URL.createObjectURL(encoded);
     const link = Object.assign(document.createElement("a"), { href: url, download: name, textContent: `Save ${name}` });
     result(url, link, `, ${(d.mp3.length / 1e6).toFixed(2)} MB, ${(d.mp3.length * 8 / seconds / 1000).toFixed(0)} kbps, ${(seconds / d.seconds).toFixed(0)}× real time`);
     if (from === source) {
       const label = mode === "vbr" ? `V${value}` : mode === "abr" ? `~${value} kbps` : `${value} kbps`;
-      await add(`Velvet MP3 ${label}`, await audio.decodeAudioData(d.mp3.buffer.slice(0)), "velvetmp3");
+      try {
+        const decoded = await read(encoded, audio);
+        if (from === source && d.id === job) await add(`Velvet MP3 ${label}`, toBuffer(decoded), "velvetmp3");
+      } catch {
+        if (from === source && d.id === job) $("result").append(" Playback unavailable.");
+      }
     }
   };
 };

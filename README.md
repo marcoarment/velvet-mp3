@@ -69,6 +69,11 @@ older file whole. `VelvetEncoder` takes samples or `AVAudioPCMBuffer`s of `Float
 
 [Encode a file in your browser](https://marcoarment.github.io/velvet-mp3/encoder/) or [compare Velvet MP3 with LAME and optional Opus](https://marcoarment.github.io/velvet-mp3-comparisons/). Your audio stays on your device.
 
+Choose or drop a WAV, FLAC, AIFF, MP3, M4A or MP4 file. The same formats work when adding another encoder’s file for comparison.
+The page reads PCM WAV directly to preserve its sample rate. It tries Web Audio for other files, with a local WebAssembly fallback for MP3
+and for AAC-LC and Apple Lossless (ALAC) audio in M4A and MP4, including video files. Other formats such as raw AAC, Ogg, Opus and WebM
+depend on browser support. Use unprotected files.
+
 Run these commands from the project root to build and test the standalone page.
 
 ```sh
@@ -219,3 +224,7 @@ Velvet MP3 is dedicated to the public domain under [CC0 1.0](LICENSE-CC0). If yo
 under [0BSD](LICENSE-0BSD) instead. Do whatever you want with it. No credit is needed, and there is no warranty.
 
 [`tools/minimp3.h`](https://github.com/lieff/minimp3) is also CC0. It is only used to generate tables and to check output.
+
+The standalone browser page also includes a separate [Symphonia decoder](web/input/NOTICES) under MPL 2.0 for reading audio.
+Its [source and locked build manifest](https://github.com/marcoarment/velvet-mp3-comparisons/tree/74cc28fd66ef524c042d1c75824324aa1f4cbd18/decoder)
+are in the comparisons project. Only the browser page bundles this decoder. The Velvet MP3 encoder itself remains dependency-free.
