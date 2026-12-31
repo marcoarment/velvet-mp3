@@ -2,6 +2,8 @@
 
 Open the [CBR graphs](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) or [music graphs](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music), or save the [standalone HTML file](../VELVET-COMPARISON.html) for offline use. The **Music · VBR** tab includes the settings matched to LAME V0 and a high bitrate view. Select a metric, hide curves with the legend or inspect a single point. The comparison table always includes every eligible encoder at the selected budget. The all-settings table and its CSV download follow the chart filters.
 
+Music tooltips compare the visible lines at the same actual bitrate. Points that match the displayed rate to one decimal place show their measured score and preset. An ≈ marks a value interpolated between the two adjacent points on a line. Lines that do not reach the selected bitrate are omitted. The tables and CSV downloads contain measured results only.
+
 ## Results at a glance
 
 At **64 kbps CBR** on the balanced set, the four-metric estimate put Velvet at 91.7 LAME-equivalent kbps, FLAME at 87.5, Apple HE-AAC at 90.7 and Opus (VBR) at 106.4. At **128 kbps**, the estimates were 183.6 for Velvet, 171.8 for FLAME and 183.7 for Opus (VBR). The estimates flatten when scores exceed the tested LAME range.
