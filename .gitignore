@@ -26,6 +26,7 @@ rustc-ice-*.txt
 # Velvet MP3 build products and macOS files
 .DS_Store
 swift/CVelvetMP3.xcframework
+/dist
 .build
 .swiftpm
 web/velvetmp3.html

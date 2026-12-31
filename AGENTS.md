@@ -15,7 +15,7 @@
   those alone.
 
 Before a commit: `cargo test --release`, `cargo clippy --release --all-targets -- -D warnings`. After changes in `capi`, also
-`swift/build.sh` and `swift test`. The Rust version must stay at 1.82 or below.
+`swift/build.sh` and `VELVET_LOCAL=1 swift test`. The Rust version must stay at 1.82 or below.
 
 Where the time goes (one thread): mostly the quantizer in `src/quant.rs` (`curve`, `search`) and `src/huffman.rs`, about 15% analysis.
 With many threads the serial `allocate` in `src/encoder.rs` limits.

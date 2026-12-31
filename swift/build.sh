@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds swift/CVelvetMP3.xcframework for macOS, iOS and the iOS simulator. Needs rustup with the targets below.
+# Only for work on the encoder: a package user gets the released framework. To use this one, set VELVET_LOCAL=1.
 set -e
 cd "$(dirname "$0")/../capi"
 export MACOSX_DEPLOYMENT_TARGET=12.0 IPHONEOS_DEPLOYMENT_TARGET=15.0
@@ -16,6 +17,8 @@ lib() { echo "$target/$1/release/libvelvetmp3.a"; }
 lipo -create "$(lib aarch64-apple-darwin)" "$(lib x86_64-apple-darwin)" -output "$work/mac/libvelvetmp3.a"
 lipo -create "$(lib aarch64-apple-ios-sim)" "$(lib x86_64-apple-ios)" -output "$work/sim/libvelvetmp3.a"
 cp "$(lib aarch64-apple-ios)" "$work/ios/libvelvetmp3.a"
+# Debug information of Rust's library would be most of the download.
+strip -S "$work"/*/libvelvetmp3.a 2>/dev/null
 rm -rf ../swift/CVelvetMP3.xcframework
 xcodebuild -create-xcframework \
     -library "$work/mac/libvelvetmp3.a" -headers "$work/include" \

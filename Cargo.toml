@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.82"
 license = "CC0-1.0 OR 0BSD"
 description = "Velvet MP3, an MPEG-1 Layer III encoder"
+repository = "https://github.com/marcoarment/velvet-mp3"
+keywords = ["mp3", "audio", "encoder"]
+categories = ["multimedia::encoding", "command-line-utilities"]
+include = ["/src", "/build.rs", "/README.md", "/LICENSE-*"]
 
 [lib]
 name = "velvet"
