@@ -417,20 +417,23 @@ impl Analyzer {
         put_one(0, re[0], im[0], re[0], im[0], o0, o1, o2, o3);
         put_one(half, re[half], im[half], re[half], im[half], o0, o1, o2, o3);
         let m = half - 1;
-        let mut k = 0usize;
-        while k + 4 <= m {
-            let mut a = [0f32; 4];
-            let mut b = [0f32; 4];
-            let mut c = [0f32; 4];
-            let mut d = [0f32; 4];
-            let j0 = 1 + k;
-            let r0 = n - 1 - k;
-            for l in 0..4 {
-                a[l] = re[j0 + l];
-                b[l] = im[j0 + l];
-                c[l] = re[r0 - l];
-                d[l] = im[r0 - l];
-            }
+        let m4 = m & !3;
+        let fwd_re = &re[1..1 + m4];
+        let fwd_im = &im[1..1 + m4];
+        let rev_re = &re[n - m4..n];
+        let rev_im = &im[n - m4..n];
+        for (((((((a, b), cr), dr), d0), d1), d2), d3) in fwd_re
+            .chunks_exact(4)
+            .zip(fwd_im.chunks_exact(4))
+            .zip(rev_re.rchunks_exact(4))
+            .zip(rev_im.rchunks_exact(4))
+            .zip(o0[1..1 + m4].chunks_exact_mut(4))
+            .zip(o1[1..1 + m4].chunks_exact_mut(4))
+            .zip(o2[1..1 + m4].chunks_exact_mut(4))
+            .zip(o3[1..1 + m4].chunks_exact_mut(4))
+        {
+            let c = [cr[3], cr[2], cr[1], cr[0]];
+            let d = [dr[3], dr[2], dr[1], dr[0]];
             for l in 0..4 {
                 let lr = 0.5 * (a[l] + c[l]);
                 let li = 0.5 * (b[l] - d[l]);
@@ -440,18 +443,16 @@ impl Analyzer {
                 let pr = rr * rr + ri * ri;
                 let cross = lr * rr + li * ri;
                 let half_sum = 0.5 * (pl + pr);
-                o0[j0 + l] = pl + EPS;
-                o1[j0 + l] = pr + EPS;
-                o2[j0 + l] = (half_sum + cross).max(0.0) + EPS;
-                o3[j0 + l] = (half_sum - cross).max(0.0) + EPS;
+                d0[l] = pl + EPS;
+                d1[l] = pr + EPS;
+                d2[l] = (half_sum + cross).max(0.0) + EPS;
+                d3[l] = (half_sum - cross).max(0.0) + EPS;
             }
-            k += 4;
         }
-        while k < m {
+        for k in m4..m {
             let j = 1 + k;
             let r = n - 1 - k;
             put_one(j, re[j], im[j], re[r], im[r], o0, o1, o2, o3);
-            k += 1;
         }
     }
 
@@ -479,7 +480,7 @@ impl Analyzer {
     pub fn mask_into(&self, power: &[f32], p: &Params, scratch: &mut FftScratch, out: &mut [f32]) {
         let np = self.partitions.len();
         let nbins = power.len();
-        let lpre = &mut scratch.log_pre[0][..nbins + 1];
+        let lpre = &mut scratch.log_pre1[..nbins + 1];
         // Pure SIMD map first (zero loop-carried dependency), then tight scalar prefix sum.
         {
             let dst = &mut lpre[1..];
@@ -549,27 +550,51 @@ impl Analyzer {
     ) {
         let np = self.partitions.len();
         let nbins = self.n / 2 + 1;
-        let rem_start = nbins & !7;
-        for ch in 0..CHANNELS {
-            let lpre = &mut scratch.log_pre[ch][..nbins + 1];
-            let src = &power[ch][..nbins];
-            {
-                let dst = &mut lpre[1..];
-                for (d, s) in dst.chunks_exact_mut(8).zip(src.chunks_exact(8)) {
-                    for k in 0..8 {
-                        d[k] = fast_log2_pos(s[k]);
+        let lpre = &mut scratch.log_pre4[..nbins + 1];
+        lpre[0] = [0.0; 4];
+        let mut acc = [0.0f32; 4];
+        let p0 = &power[0][..nbins];
+        let p1 = &power[1][..nbins];
+        let p2 = &power[2][..nbins];
+        let p3 = &power[3][..nbins];
+        let n4 = nbins & !3;
+        let mut base = 0usize;
+        let mut lbuf = [[0f32; 64]; 4];
+        while base < n4 {
+            let chunk = (n4 - base).min(64);
+            let p_ch = [
+                &p0[base..base + chunk],
+                &p1[base..base + chunk],
+                &p2[base..base + chunk],
+                &p3[base..base + chunk],
+            ];
+            for ch in 0..4 {
+                for (d, s) in lbuf[ch][..chunk].chunks_exact_mut(4).zip(p_ch[ch].chunks_exact(4)) {
+                    for l in 0..4 {
+                        d[l] = fast_log2_pos(s[l]);
                     }
                 }
-                for k in rem_start..nbins {
-                    dst[k] = fast_log2_pos(src[k]);
+            }
+            for (k, dst) in lpre[base + 1..base + 1 + chunk].iter_mut().enumerate() {
+                let row = [lbuf[0][k], lbuf[1][k], lbuf[2][k], lbuf[3][k]];
+                for ch in 0..4 {
+                    acc[ch] += row[ch];
                 }
+                *dst = acc;
             }
-            lpre[0] = 0.0;
-            let mut acc = 0.0f32;
-            for v in &mut lpre[1..] {
-                acc += *v;
-                *v = acc;
+            base += chunk;
+        }
+        for k in n4..nbins {
+            let row = [
+                fast_log2_pos(p0[k]),
+                fast_log2_pos(p1[k]),
+                fast_log2_pos(p2[k]),
+                fast_log2_pos(p3[k]),
+            ];
+            for ch in 0..4 {
+                acc[ch] += row[ch];
             }
+            lpre[k + 1] = acc;
         }
         // Partition energies `[partition][4]` computed once (disjoint bins).
         let mut energy4 = [[0f32; 4]; 128];
@@ -589,8 +614,15 @@ impl Analyzer {
             let (p0, p1) = q.flat_parts;
             let (b0, b1) = q.flat_bins;
             let mut psum = [0f32; 4];
-            for ch in 0..4 {
-                psum[ch] = sum(&power[ch][a..b0]) + sum(&power[ch][b1..b]);
+            if a < b0 {
+                for ch in 0..4 {
+                    psum[ch] = sum(&power[ch][a..b0]);
+                }
+            }
+            if b1 < b {
+                for ch in 0..4 {
+                    psum[ch] += sum(&power[ch][b1..b]);
+                }
             }
             for pe in &energy4[p0..p1] {
                 for ch in 0..4 {
@@ -600,10 +632,12 @@ impl Analyzer {
             let en = energy4[i];
             let toff = self.tone_offset[i];
             let noff = p.noise_offset;
+            let la = scratch.log_pre4[a];
+            let lb = scratch.log_pre4[b];
             let mut m = [0f32; 4];
             for ch in 0..4 {
                 let ar = psum[ch] * count;
-                let fl = (scratch.log_pre[ch][b] - scratch.log_pre[ch][a]) * count;
+                let fl = (lb[ch] - la[ch]) * count;
                 let flat_db = 3.0103 * (fast_log2_pos(ar) - fl);
                 let tone = ((flat_db - p.flat_lo) * slope).clamp(0.0, 1.0);
                 let offset = tone * toff + (1.0 - tone) * noff;
@@ -632,38 +666,52 @@ impl Analyzer {
             }
         }
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-        for j in 0..np {
-            let (a, b) = self.reach[j];
-            let sp = &self.spread[j * np + a..j * np + b];
-            let ms = &masker4[a..b];
-            let mut s0 = [0f32; 4];
-            let mut s1 = [0f32; 4];
-            let mut s2 = [0f32; 4];
-            let mut s3 = [0f32; 4];
-            let sp4 = sp.chunks_exact(4);
-            let ms4 = ms.chunks_exact(4);
-            for (w, m) in sp4.remainder().iter().zip(ms4.remainder()) {
-                for ch in 0..4 {
-                    s0[ch] = fma(*w, m[ch], s0[ch]);
+        {
+            let mut spread4 = [[0f32; 4]; 128];
+            for j in 0..np {
+                let (a, b) = self.reach[j];
+                let sp = &self.spread[j * np + a..j * np + b];
+                let ms = &masker4[a..b];
+                let mut s0 = [0f32; 4];
+                let mut s1 = [0f32; 4];
+                let mut s2 = [0f32; 4];
+                let mut s3 = [0f32; 4];
+                let sp4 = sp.chunks_exact(4);
+                let ms4 = ms.chunks_exact(4);
+                for (w, m) in sp4.remainder().iter().zip(ms4.remainder()) {
+                    for ch in 0..4 {
+                        s0[ch] = fma(*w, m[ch], s0[ch]);
+                    }
                 }
-            }
-            for (w, m) in sp4.zip(ms4) {
-                let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
-                let (m0, m1, m2, m3) = (m[0], m[1], m[2], m[3]);
-                for ch in 0..4 {
-                    s0[ch] = fma(w0, m0[ch], s0[ch]);
-                    s1[ch] = fma(w1, m1[ch], s1[ch]);
-                    s2[ch] = fma(w2, m2[ch], s2[ch]);
-                    s3[ch] = fma(w3, m3[ch], s3[ch]);
+                for (w, m) in sp4.zip(ms4) {
+                    let (w0, w1, w2, w3) = (w[0], w[1], w[2], w[3]);
+                    let (m0, m1, m2, m3) = (m[0], m[1], m[2], m[3]);
+                    for ch in 0..4 {
+                        s0[ch] = fma(w0, m0[ch], s0[ch]);
+                        s1[ch] = fma(w1, m1[ch], s1[ch]);
+                        s2[ch] = fma(w2, m2[ch], s2[ch]);
+                        s3[ch] = fma(w3, m3[ch], s3[ch]);
+                    }
                 }
+                let mut v4 = [0f32; 4];
+                for ch in 0..4 {
+                    v4[ch] = (s0[ch] + s1[ch]) + (s2[ch] + s3[ch]);
+                }
+                spread4[j] = v4;
             }
-            let n = self.norm[j];
-            let mut v4 = [0f32; 4];
-            for ch in 0..4 {
-                v4[ch] = (s0[ch] + s1[ch]) + (s2[ch] + s3[ch]);
+            for (v, &n) in spread4[..np].iter_mut().zip(&self.norm) {
+                let src = *v;
+                let mut t4 = [0f32; 4];
+                for ch in 0..4 {
+                    t4[ch] = fast_exp2(fast_log2(src[ch]) * root) * n;
+                }
+                *v = t4;
             }
-            for ch in 0..4 {
-                out[ch][j] = fast_exp2(fast_log2(v4[ch]) * root) * n;
+            for (j, t4) in spread4[..np].iter().enumerate() {
+                out[0][j] = t4[0];
+                out[1][j] = t4[1];
+                out[2][j] = t4[2];
+                out[3][j] = t4[3];
             }
         }
     }
@@ -682,12 +730,17 @@ impl Analyzer {
         let mut density = [[0f32; 4]; 128];
         for (i, q) in self.partitions.iter().enumerate() {
             let inv_w = 1.0 / (q.hi - q.lo) as f32;
+            let th = [threshold[0][i], threshold[1][i], threshold[2][i], threshold[3][i]];
             let mut d = [0f32; 4];
             for ch in 0..4 {
-                d[ch] = fast_exp2(exp * fast_log2_pos(threshold[ch][i] * inv_w + 1e-30));
+                d[ch] = fast_exp2(exp * fast_log2_pos(th[ch] * inv_w + 1e-30));
             }
             density[i] = d;
         }
+        let nb = self.bands.len();
+        let mut e4 = [[0f32; 4]; 22];
+        let mut t4 = [[0f32; 4]; 22];
+        let mut a4 = [[0f32; 4]; 22];
         for (b, band) in self.bands.iter().enumerate() {
             let mut e = [0f32; 4];
             let (e0i, e0s) = band.ends[0];
@@ -702,15 +755,24 @@ impl Analyzer {
                     t[ch] = fma(d[ch], s, t[ch]);
                 }
             }
-            let w = band.width;
+            e4[b] = e;
+            t4[b] = t;
+        }
+        for b in 0..nb {
+            let w = self.bands[b].width;
             let inv_w = 1.0 / w;
+            let e = e4[b];
+            let t = t4[b];
             let mut allowed = [0f32; 4];
             for ch in 0..4 {
                 let tv = w * fast_exp2(fast_log2(t[ch] * inv_w) * inv_exp);
                 let ratio = fast_log2(tv / e[ch]);
                 allowed[ch] = e[ch] * fast_exp2(pivot + (ratio - pivot) * p.smr_exp);
             }
-            put(b, e, allowed);
+            a4[b] = allowed;
+        }
+        for b in 0..nb {
+            put(b, e4[b], a4[b]);
         }
     }
 
@@ -742,6 +804,9 @@ pub fn fma(a: f32, b: f32, c: f32) -> f32 {
 /// Sum in eight lanes.
 #[inline]
 pub fn sum(x: &[f32]) -> f32 {
+    if x.len() < 8 {
+        return x.iter().sum();
+    }
     let mut s = [0f32; 8];
     let c = x.chunks_exact(8);
     let rest: f32 = c.remainder().iter().sum();
@@ -786,13 +851,13 @@ pub fn fast_log2_pos(x: f32) -> f32 {
 /// log2 with max error ~1.65e-5, safe for zero/tiny inputs.
 #[inline(always)]
 pub fn fast_log2(x: f32) -> f32 {
-    fast_log2_pos(if x > 1e-37 { x } else { 1e-37 })
+    fast_log2_pos(x.max(1e-37))
 }
 
 /// 2^x with a relative error below 1e-4, branchless & SIMD-friendly (no `floor32` call).
 #[inline(always)]
 pub fn fast_exp2(x: f32) -> f32 {
-    let x = if x < -126.0 { -126.0 } else if x > 126.0 { 126.0 } else { x };
+    let x = x.max(-126.0).min(126.0);
     // Shift into [0.0, 252.0] so truncation == floor and `floor(x) + 127 == k + 1`.
     let y = x + 126.0;
     let k = y as u32;

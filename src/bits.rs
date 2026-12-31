@@ -27,6 +27,17 @@ impl BitWriter {
         }
     }
 
+    #[inline(always)]
+    pub fn state(&self) -> (u64, u32) {
+        (self.acc, self.n)
+    }
+
+    #[inline(always)]
+    pub fn set_state(&mut self, acc: u64, n: u32) {
+        self.acc = acc;
+        self.n = n;
+    }
+
     pub fn len(&self) -> usize {
         self.bytes.len() * 8 + self.n as usize
     }

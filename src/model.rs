@@ -54,6 +54,10 @@ pub struct Model {
     unmask: [Vec<f32>; 2],
     side_trim: [Vec<f32>; 2],
     loud_weight: Vec<f32>,
+    pre_decay: f32,
+    pre_limit: f32,
+    ms_cap: f32,
+    side_cap: f32,
 }
 
 /// What does depend on the past.
@@ -115,7 +119,11 @@ impl Model {
         // Fade in only as the nominal budget approaches 128 kbps stereo at 44.1 kHz.
         let bits = kbps * 1000.0 / (channels as f32 * hz);
         let pulse_protection = if abr { 0.0 } else { ((bits - 1.25) / 0.20).clamp(0.0, 1.0) };
-        Model { stereo: channels == 2, pulse_protection, long, short, long_to_short, unmask, side_trim, loud_weight, p }
+        let pre_decay = db(-p.post_decay);
+        let pre_limit = db(-p.pre_limit);
+        let ms_cap = db(p.ms_cap);
+        let side_cap = db(p.side_cap);
+        Model { stereo: channels == 2, pulse_protection, long, short, long_to_short, unmask, side_trim, loud_weight, pre_decay, pre_limit, ms_cap, side_cap, p }
     }
 
     /// Channels to analyse: L, or L, R, M and S.
@@ -166,10 +174,8 @@ impl Model {
         let mut long = [[0f32; MAX_LONG_PARTS]; CHANNELS];
         if self.stereo {
             self.long.mask_into_4ch(&scratch.power_long, &self.p, &mut scratch.fft, &mut long);
-            for (ch, row) in long.iter_mut().enumerate() {
-                self.limit_pre_echo(ch, near, &mut row[..long_np]);
-            }
-            stereo(&mut long, &self.unmask[0], &self.side_trim[0], &self.p);
+            self.limit_pre_echo_4ch(near, &mut long);
+            stereo(&mut long, &self.unmask[0], &self.side_trim[0], self.ms_cap, self.side_cap);
             self.long.to_bands_4ch(&scratch.power_long, &long, &self.p, |b, e, t| {
                 for ch in 0..CHANNELS {
                     g.energy_long[ch][b] = e[ch];
@@ -230,7 +236,7 @@ impl Model {
                 }
             }
             if self.stereo {
-                stereo(&mut m, &self.unmask[1], &self.side_trim[1], &self.p);
+                stereo(&mut m, &self.unmask[1], &self.side_trim[1], self.ms_cap, self.side_cap);
                 self.short.to_bands_4ch(&scratch.power_short, &m, &self.p, |b, e, t| {
                     for ch in 0..CHANNELS {
                         g.energy_short[ch][b][w] = e[ch];
@@ -336,11 +342,52 @@ impl Model {
 
     /// Noise spreads evenly over a long window. Where a part of the window masks less than the
     /// average, also after forward masking from what came before, the threshold drops.
+    /// 4-channel-parallel `limit_pre_echo` for stereo (L, R, M, S).
+    fn limit_pre_echo_4ch(&self, near: [&Windows; 3], threshold: &mut [[f32; MAX_LONG_PARTS]; CHANNELS]) {
+        let decay = self.pre_decay;
+        let limit = self.pre_limit;
+        let strength = self.p.pre_strength;
+        let short_np = self.short.partitions();
+        let mut drop = [[1f32; 4]; MAX_SHORT_PARTS];
+        let e0 = &near[0].energy[1];
+        let e1 = &near[0].energy[2];
+        let e2 = &near[1].energy[0];
+        let e3 = &near[1].energy[1];
+        let e4 = &near[1].energy[2];
+        let e5 = &near[2].energy[0];
+        for (j, dst) in drop.iter_mut().enumerate().take(short_np) {
+            let mut held = [e0[0][j], e0[1][j], e0[2][j], e0[3][j]];
+            let mut least = [f32::MAX; 4];
+            let mut sum = [0.0f32; 4];
+            for e in [e1, e2, e3, e4, e5] {
+                let x = [e[0][j], e[1][j], e[2][j], e[3][j]];
+                for ch in 0..4 {
+                    held[ch] = x[ch].max(held[ch] * decay);
+                    least[ch] = least[ch].min(held[ch]);
+                    sum[ch] += x[ch];
+                }
+            }
+            let mut d = [0f32; 4];
+            for ch in 0..4 {
+                let x = (least[ch] / (0.2 * sum[ch]).max(1e-12)).clamp(1e-6, 1.0);
+                d[ch] = fast_exp2(strength * fast_log2(x)).max(limit);
+            }
+            *dst = d;
+        }
+        for (i, &j) in self.long_to_short.iter().enumerate() {
+            let d = drop[j];
+            threshold[0][i] *= d[0];
+            threshold[1][i] *= d[1];
+            threshold[2][i] *= d[2];
+            threshold[3][i] *= d[3];
+        }
+    }
+
     fn limit_pre_echo(&self, ch: usize, near: [&Windows; 3], threshold: &mut [f32]) {
-        let windows = [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1)].map(|(g, w)| &near[g].energy[w][ch]);
-        let decay = db(-self.p.post_decay);
-        let limit = db(-self.p.pre_limit);
-        let mut drop = [1f32; 128];
+        let windows = [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0)].map(|(g, w)| &near[g].energy[w][ch]);
+        let decay = self.pre_decay;
+        let limit = self.pre_limit;
+        let mut drop = [1f32; MAX_SHORT_PARTS];
         for (j, d) in drop.iter_mut().enumerate().take(self.short.partitions()) {
             let t = windows.map(|m| m[j]);
             let (mut held, mut least, mut sum) = (t[0], f32::MAX, 0.0);
@@ -378,8 +425,7 @@ impl Model {
 
 /// Noise in M or S reaches both ears. At low frequencies the ear hears noise whose interaural phase
 /// differs from that of the masker, so M masks noise in S less there, and the other way round.
-fn stereo<const N: usize>(m: &mut [[f32; N]; CHANNELS], unmask: &[f32], side_trim: &[f32], p: &Params) {
-    let (cap, side_cap) = (db(p.ms_cap), db(p.side_cap));
+fn stereo<const N: usize>(m: &mut [[f32; N]; CHANNELS], unmask: &[f32], side_trim: &[f32], cap: f32, side_cap: f32) {
     for (j, (&u, &trim)) in unmask.iter().zip(side_trim).enumerate() {
         let least = m[0][j].min(m[1][j]) * cap;
         let (a, b) = (m[2][j], m[3][j]);

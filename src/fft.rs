@@ -10,8 +10,10 @@ pub struct FftScratch {
     pub im: [f32; 2048],
     re2: [f32; 2048],
     im2: [f32; 2048],
-    /// Reusable prefix-sum scratch for log2(power) across up to 4 channels (eliminates 16 KB stack zeroing).
-    pub log_pre: [[f32; 1026]; 4],
+    /// Reusable prefix-sum scratch for log2(power) across 4 channels in SoA `[bin][ch]` layout (4-wide SIMD).
+    pub log_pre4: [[f32; 4]; 1026],
+    /// Reusable prefix-sum scratch for mono log2(power).
+    pub log_pre1: [f32; 1026],
 }
 
 impl Default for FftScratch {
@@ -21,7 +23,8 @@ impl Default for FftScratch {
             im: [0.0; 2048],
             re2: [0.0; 2048],
             im2: [0.0; 2048],
-            log_pre: [[0.0; 1026]; 4],
+            log_pre4: [[0.0; 4]; 1026],
+            log_pre1: [0.0; 1026],
         }
     }
 }
@@ -46,9 +49,9 @@ impl Default for PsyScratch {
 
 pub struct Fft {
     n: usize,
-    /// Pre-transposed 4-wide SoA twiddles for the first pass (`stride == 1`): `[group4][6][4]`.
-    twiddles_s1: Vec<[[f32; 4]; 6]>,
-    /// Remaining `stride == 1` twiddles when `n/4` is not a multiple of 4 (only `n == 4` or `n == 8`).
+    /// Pre-transposed 16-wide SoA twiddles for the first pass (`stride == 1`): `[group16][6][16]`.
+    twiddles_s1: Vec<[[f32; 16]; 6]>,
+    /// Remaining `stride == 1` twiddles when `n/4` is not a multiple of 16 (only `n < 64`).
     twiddles_s1_tail: Vec<[f32; 6]>,
     /// `(w, w^2, w^3)` of every butterfly for passes with `stride >= 4`, as cosines and sines.
     twiddles: Vec<[f32; 6]>,
@@ -74,11 +77,13 @@ impl Fft {
                 pass.push([a.1, a.0, b.1, b.0, c.1, c.0].map(|x| x as f32));
             }
             if first {
-                let chunks = pass.chunks_exact(4);
+                let chunks = pass.chunks_exact(16);
                 for ch in chunks.clone() {
-                    let mut soa = [[0f32; 4]; 6];
+                    let mut soa = [[0f32; 16]; 6];
                     for t in 0..6 {
-                        soa[t] = [ch[0][t], ch[1][t], ch[2][t], ch[3][t]];
+                        for l in 0..16 {
+                            soa[t][l] = ch[l][t];
+                        }
                     }
                     twiddles_s1.push(soa);
                 }
@@ -168,54 +173,63 @@ impl Fft {
     }
 }
 
-/// First radix-4 pass (`stride == 1`) using pre-transposed 4-wide SoA twiddles.
-fn pass4_s1(w4: &[[[f32; 4]; 6]], w_tail: &[[f32; 6]], re: &[f32], im: &[f32], yr: &mut [f32], yi: &mut [f32]) {
-    let quarter = w4.len() * 4 + w_tail.len();
+/// First radix-4 pass (`stride == 1`) using pre-transposed 16-wide SoA twiddles.
+/// Separating the contiguous 16-element butterfly from the stride-4 scatter lets LLVM's loop vectorizer
+/// emit pure 4-wide NEON `fadd.4s`/`fsub.4s`/`fmul.4s` + `st4.4s` with zero bounds checks or spills.
+#[inline(never)]
+fn pass4_s1(w16: &[[[f32; 16]; 6]], w_tail: &[[f32; 6]], re: &[f32], im: &[f32], yr: &mut [f32], yi: &mut [f32]) {
+    let quarter = w16.len() * 16 + w_tail.len();
     let (r0, r) = re.split_at(quarter);
     let (r1, r) = r.split_at(quarter);
     let (r2, r3) = r.split_at(quarter);
     let (i0, i) = im.split_at(quarter);
     let (i1, i) = i.split_at(quarter);
     let (i2, i3) = i.split_at(quarter);
-    for (g, w) in w4.iter().enumerate() {
-        let k = g * 4;
-        let mut o0r = [0f32; 4];
-        let mut o1r = [0f32; 4];
-        let mut o2r = [0f32; 4];
-        let mut o3r = [0f32; 4];
-        let mut o0i = [0f32; 4];
-        let mut o1i = [0f32; 4];
-        let mut o2i = [0f32; 4];
-        let mut o3i = [0f32; 4];
-        let (w0, w1, w2, w3, w4_, w5) = (&w[0], &w[1], &w[2], &w[3], &w[4], &w[5]);
-        for l in 0..4 {
-            let idx = k + l;
-            let (ar, ai, br, bi) = (r0[idx] + r2[idx], i0[idx] + i2[idx], r0[idx] - r2[idx], i0[idx] - i2[idx]);
-            let (cr, ci, dr, di) = (r1[idx] + r3[idx], i1[idx] + i3[idx], r1[idx] - r3[idx], i1[idx] - i3[idx]);
-            let (xr, xi, yr_, yi_, zr, zi) = (br + di, bi - dr, ar - cr, ai - ci, br - di, bi + dr);
+    let n16 = w16.len() * 16;
+    for (((((((((w, a0), a1), a2), a3), b0), b1), b2), b3), (yr_out, yi_out)) in w16
+        .iter()
+        .zip(r0[..n16].chunks_exact(16))
+        .zip(r1[..n16].chunks_exact(16))
+        .zip(r2[..n16].chunks_exact(16))
+        .zip(r3[..n16].chunks_exact(16))
+        .zip(i0[..n16].chunks_exact(16))
+        .zip(i1[..n16].chunks_exact(16))
+        .zip(i2[..n16].chunks_exact(16))
+        .zip(i3[..n16].chunks_exact(16))
+        .zip(yr[..4 * n16].chunks_exact_mut(64).zip(yi[..4 * n16].chunks_exact_mut(64)))
+    {
+        let (mut o0r, mut o1r, mut o2r, mut o3r) = ([0f32; 16], [0f32; 16], [0f32; 16], [0f32; 16]);
+        let (mut o0i, mut o1i, mut o2i, mut o3i) = ([0f32; 16], [0f32; 16], [0f32; 16], [0f32; 16]);
+        let (w0, w1, w2, w3, w4, w5) = (&w[0], &w[1], &w[2], &w[3], &w[4], &w[5]);
+        for l in 0..16 {
+            let (ar, ai, br, bi) = (a0[l] + a2[l], b0[l] + b2[l], a0[l] - a2[l], b0[l] - b2[l]);
+            let (cr, ci, dr, di) = (a1[l] + a3[l], b1[l] + b3[l], a1[l] - a3[l], b1[l] - b3[l]);
+            let (xr, xi) = (br + di, bi - dr);
+            let (yr_, yi_) = (ar - cr, ai - ci);
+            let (zr, zi) = (br - di, bi + dr);
             o0r[l] = ar + cr;
             o0i[l] = ai + ci;
             o1r[l] = fma(xr, w0[l], -xi * w1[l]);
             o1i[l] = fma(xr, w1[l], xi * w0[l]);
             o2r[l] = fma(yr_, w2[l], -yi_ * w3[l]);
             o2i[l] = fma(yr_, w3[l], yi_ * w2[l]);
-            o3r[l] = fma(zr, w4_[l], -zi * w5[l]);
-            o3i[l] = fma(zr, w5[l], zi * w4_[l]);
+            o3r[l] = fma(zr, w4[l], -zi * w5[l]);
+            o3i[l] = fma(zr, w5[l], zi * w4[l]);
         }
-        let base = 4 * k;
-        for l in 0..4 {
-            let off = base + 4 * l;
-            yr[off] = o0r[l];
-            yr[off + 1] = o1r[l];
-            yr[off + 2] = o2r[l];
-            yr[off + 3] = o3r[l];
-            yi[off] = o0i[l];
-            yi[off + 1] = o1i[l];
-            yi[off + 2] = o2i[l];
-            yi[off + 3] = o3i[l];
+        for (l, dst) in yr_out.chunks_exact_mut(4).enumerate() {
+            dst[0] = o0r[l];
+            dst[1] = o1r[l];
+            dst[2] = o2r[l];
+            dst[3] = o3r[l];
+        }
+        for (l, dst) in yi_out.chunks_exact_mut(4).enumerate() {
+            dst[0] = o0i[l];
+            dst[1] = o1i[l];
+            dst[2] = o2i[l];
+            dst[3] = o3i[l];
         }
     }
-    for (k, w) in (w4.len() * 4..).zip(w_tail.iter()) {
+    for (k, w) in (n16..).zip(w_tail.iter()) {
         let (ar, ai, br, bi) = (r0[k] + r2[k], i0[k] + i2[k], r0[k] - r2[k], i0[k] - i2[k]);
         let (cr, ci, dr, di) = (r1[k] + r3[k], i1[k] + i3[k], r1[k] - r3[k], i1[k] - i3[k]);
         let (xr, xi, yr_, yi_, zr, zi) = (br + di, bi - dr, ar - cr, ai - ci, br - di, bi + dr);
@@ -233,30 +247,54 @@ fn pass4_const<const STRIDE: usize>(w: &[[f32; 6]], re: &[f32], im: &[f32], yr: 
     let (i0, i) = im.split_at(quarter);
     let (i1, i) = i.split_at(quarter);
     let (i2, i3) = i.split_at(quarter);
-    for (p, ((w, yr), yi)) in w.iter().zip(yr.chunks_exact_mut(4 * STRIDE)).zip(yi.chunks_exact_mut(4 * STRIDE)).enumerate() {
-        let (a0, a) = yr.split_at_mut(STRIDE);
+    // Peel p == 0 (unit twiddles): eliminates `if p == 0` branch inside the main loop.
+    if !w.is_empty() {
+        let (yr0, yr_rest) = yr.split_at_mut(4 * STRIDE);
+        let (yi0, yi_rest) = yi.split_at_mut(4 * STRIDE);
+        let (a0, a) = yr0.split_at_mut(STRIDE);
         let (a1, a) = a.split_at_mut(STRIDE);
         let (a2, a3) = a.split_at_mut(STRIDE);
-        let (b0, b) = yi.split_at_mut(STRIDE);
+        let (b0, b) = yi0.split_at_mut(STRIDE);
         let (b1, b) = b.split_at_mut(STRIDE);
         let (b2, b3) = b.split_at_mut(STRIDE);
-        let from = p * STRIDE;
-        let (r0, r1, r2, r3) = (&r0[from..][..STRIDE], &r1[from..][..STRIDE], &r2[from..][..STRIDE], &r3[from..][..STRIDE]);
-        let (i0, i1, i2, i3) = (&i0[from..][..STRIDE], &i1[from..][..STRIDE], &i2[from..][..STRIDE], &i3[from..][..STRIDE]);
-        if p == 0 {
-            for k in 0..STRIDE {
-                let (ar, ai, br, bi) = (r0[k] + r2[k], i0[k] + i2[k], r0[k] - r2[k], i0[k] - i2[k]);
-                let (cr, ci, dr, di) = (r1[k] + r3[k], i1[k] + i3[k], r1[k] - r3[k], i1[k] - i3[k]);
-                a0[k] = ar + cr;
-                b0[k] = ai + ci;
-                a1[k] = br + di;
-                b1[k] = bi - dr;
-                a2[k] = ar - cr;
-                b2[k] = ai - ci;
-                a3[k] = br - di;
-                b3[k] = bi + dr;
-            }
-        } else {
+        let (sr0, rr0) = r0.split_at(STRIDE);
+        let (sr1, rr1) = r1.split_at(STRIDE);
+        let (sr2, rr2) = r2.split_at(STRIDE);
+        let (sr3, rr3) = r3.split_at(STRIDE);
+        let (si0, ri0) = i0.split_at(STRIDE);
+        let (si1, ri1) = i1.split_at(STRIDE);
+        let (si2, ri2) = i2.split_at(STRIDE);
+        let (si3, ri3) = i3.split_at(STRIDE);
+        for k in 0..STRIDE {
+            let (ar, ai, br, bi) = (sr0[k] + sr2[k], si0[k] + si2[k], sr0[k] - sr2[k], si0[k] - si2[k]);
+            let (cr, ci, dr, di) = (sr1[k] + sr3[k], si1[k] + si3[k], sr1[k] - sr3[k], si1[k] - si3[k]);
+            a0[k] = ar + cr;
+            b0[k] = ai + ci;
+            a1[k] = br + di;
+            b1[k] = bi - dr;
+            a2[k] = ar - cr;
+            b2[k] = ai - ci;
+            a3[k] = br - di;
+            b3[k] = bi + dr;
+        }
+        for (((((((((w, yr), yi), r0), r1), r2), r3), i0), i1), (i2, i3)) in w[1..]
+            .iter()
+            .zip(yr_rest.chunks_exact_mut(4 * STRIDE))
+            .zip(yi_rest.chunks_exact_mut(4 * STRIDE))
+            .zip(rr0.chunks_exact(STRIDE))
+            .zip(rr1.chunks_exact(STRIDE))
+            .zip(rr2.chunks_exact(STRIDE))
+            .zip(rr3.chunks_exact(STRIDE))
+            .zip(ri0.chunks_exact(STRIDE))
+            .zip(ri1.chunks_exact(STRIDE))
+            .zip(ri2.chunks_exact(STRIDE).zip(ri3.chunks_exact(STRIDE)))
+        {
+            let (a0, a) = yr.split_at_mut(STRIDE);
+            let (a1, a) = a.split_at_mut(STRIDE);
+            let (a2, a3) = a.split_at_mut(STRIDE);
+            let (b0, b) = yi.split_at_mut(STRIDE);
+            let (b1, b) = b.split_at_mut(STRIDE);
+            let (b2, b3) = b.split_at_mut(STRIDE);
             let (w0, w1, w2, w3, w4, w5) = (w[0], w[1], w[2], w[3], w[4], w[5]);
             for k in 0..STRIDE {
                 let (ar, ai, br, bi) = (r0[k] + r2[k], i0[k] + i2[k], r0[k] - r2[k], i0[k] - i2[k]);

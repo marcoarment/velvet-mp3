@@ -244,25 +244,33 @@ impl Filterbank {
     /// Subband samples of the 576 input samples that end `x`, which starts 480 samples earlier.
     pub fn subbands(&self, x: &[f32], out: &mut Subbands) {
         assert!(x.len() == LINES + 480);
-        // Process 4 slots at a time (4 * 4 + 2 = 18 slots).
-        for group in (0..SLOTS).step_by(4) {
-            let count = (SLOTS - group).min(4);
+        let [w0, w1, w2, w3, w4, w5, w6, w7] = &self.window;
+        // 4 full 4-slot groups (slots 0..16): constant lane count 4 eliminates z_rev/u zeroing memsets.
+        for group in [0usize, 4, 8, 12] {
             let mut z_rev = [[0f32; 64]; 4];
-            for lane in 0..count {
+            for (lane, z) in z_rev.iter_mut().enumerate() {
                 let s = &x[(group + lane) * 32..(group + lane) * 32 + 512];
-                let z = &mut z_rev[lane];
-                for j in 0..8 {
-                    let w = &self.window[j];
-                    let part: &[f32; 64] = s[448 - j * 64..512 - j * 64].try_into().unwrap();
-                    for i in 0..64 {
-                        z[i] = fma(w[i], part[i], z[i]);
-                    }
+                let p0: &[f32; 64] = s[448..512].try_into().unwrap();
+                let p1: &[f32; 64] = s[384..448].try_into().unwrap();
+                let p2: &[f32; 64] = s[320..384].try_into().unwrap();
+                let p3: &[f32; 64] = s[256..320].try_into().unwrap();
+                let p4: &[f32; 64] = s[192..256].try_into().unwrap();
+                let p5: &[f32; 64] = s[128..192].try_into().unwrap();
+                let p6: &[f32; 64] = s[64..128].try_into().unwrap();
+                let p7: &[f32; 64] = s[0..64].try_into().unwrap();
+                for i in 0..64 {
+                    let v = fma(w0[i], p0[i], 0.0);
+                    let v = fma(w1[i], p1[i], v);
+                    let v = fma(w2[i], p2[i], v);
+                    let v = fma(w3[i], p3[i], v);
+                    let v = fma(w4[i], p4[i], v);
+                    let v = fma(w5[i], p5[i], v);
+                    let v = fma(w6[i], p6[i], v);
+                    z[i] = fma(w7[i], p7[i], v);
                 }
             }
-            // Fold z[i] = z_rev[lane][63 - i] into 32 4-wide vectors u[0..32].
             let mut u = [[0f32; 4]; 32];
-            for lane in 0..count {
-                let zr = &z_rev[lane];
+            for (lane, zr) in z_rev.iter().enumerate() {
                 u[0][lane] = zr[63 - 16];
                 for j in 1..=16 {
                     u[j][lane] = zr[63 - (16 + j)] + zr[63 - (16 - j)];
@@ -272,14 +280,62 @@ impl Filterbank {
                 }
             }
             let y = self.dct3_32_x4(&u);
-            // Write out, inverting odd slots of odd subbands as the decoder expects.
             for k in 0..SB {
-                let odd_k = k & 1 == 1;
+                let yk = y[k];
                 let row = &mut out[k];
-                for (lane, &v) in y[k].iter().enumerate().take(count) {
-                    let slot = group + lane;
-                    row[slot] = if odd_k && (slot & 1 == 1) { -v } else { v };
+                if k & 1 == 1 {
+                    row[group] = yk[0];
+                    row[group + 1] = -yk[1];
+                    row[group + 2] = yk[2];
+                    row[group + 3] = -yk[3];
+                } else {
+                    row[group] = yk[0];
+                    row[group + 1] = yk[1];
+                    row[group + 2] = yk[2];
+                    row[group + 3] = yk[3];
                 }
+            }
+        }
+        // Final 2 slots (16, 17).
+        {
+            let mut z_rev = [[0f32; 64]; 2];
+            for (lane, z) in z_rev.iter_mut().enumerate() {
+                let s = &x[(16 + lane) * 32..(16 + lane) * 32 + 512];
+                let p0: &[f32; 64] = s[448..512].try_into().unwrap();
+                let p1: &[f32; 64] = s[384..448].try_into().unwrap();
+                let p2: &[f32; 64] = s[320..384].try_into().unwrap();
+                let p3: &[f32; 64] = s[256..320].try_into().unwrap();
+                let p4: &[f32; 64] = s[192..256].try_into().unwrap();
+                let p5: &[f32; 64] = s[128..192].try_into().unwrap();
+                let p6: &[f32; 64] = s[64..128].try_into().unwrap();
+                let p7: &[f32; 64] = s[0..64].try_into().unwrap();
+                for i in 0..64 {
+                    let v = fma(w0[i], p0[i], 0.0);
+                    let v = fma(w1[i], p1[i], v);
+                    let v = fma(w2[i], p2[i], v);
+                    let v = fma(w3[i], p3[i], v);
+                    let v = fma(w4[i], p4[i], v);
+                    let v = fma(w5[i], p5[i], v);
+                    let v = fma(w6[i], p6[i], v);
+                    z[i] = fma(w7[i], p7[i], v);
+                }
+            }
+            let mut u = [[0f32; 4]; 32];
+            for (lane, zr) in z_rev.iter().enumerate() {
+                u[0][lane] = zr[63 - 16];
+                for j in 1..=16 {
+                    u[j][lane] = zr[63 - (16 + j)] + zr[63 - (16 - j)];
+                }
+                for j in 17..32 {
+                    u[j][lane] = zr[63 - (16 + j)] - zr[63 - (80 - j)];
+                }
+            }
+            let y = self.dct3_32_x4(&u);
+            for k in 0..SB {
+                let yk = y[k];
+                let row = &mut out[k];
+                row[16] = yk[0];
+                row[17] = if k & 1 == 1 { -yk[1] } else { yk[1] };
             }
         }
     }
@@ -354,8 +410,27 @@ impl Filterbank {
         let active_sb = (max_lines.div_ceil(18) + 1).min(SB);
         let w = &self.shape[block as usize];
         let mut sb = 0;
-        while sb < active_sb {
-            let count = (active_sb - sb).min(4);
+        while sb + 4 <= active_sb {
+            let mut t = [[0f32; 4]; 18];
+            for lane in 0..4 {
+                let a = &before[sb + lane];
+                let b = &now[sb + lane];
+                for i in 0..9 {
+                    t[i][lane] = -w[27 + i] * b[9 + i] - w[26 - i] * b[8 - i];
+                    t[9 + i][lane] = w[i] * a[i] - w[17 - i] * a[17 - i];
+                }
+            }
+            let y = self.dct4_18_x4(&t);
+            for lane in 0..4 {
+                let dst = &mut out[(sb + lane) * 18..(sb + lane) * 18 + 18];
+                for k in 0..18 {
+                    dst[k] = y[k][lane];
+                }
+            }
+            sb += 4;
+        }
+        if sb < active_sb {
+            let count = active_sb - sb;
             let mut t = [[0f32; 4]; 18];
             for lane in 0..count {
                 let a = &before[sb + lane];
@@ -372,7 +447,6 @@ impl Filterbank {
                     dst[k] = y[k][lane];
                 }
             }
-            sb += 4;
         }
         if active_sb < SB {
             out[active_sb * 18..].fill(0.0);

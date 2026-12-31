@@ -19,3 +19,8 @@ Before a commit: `cargo test --release`, `cargo clippy --release --all-targets -
 
 Where the time goes (one thread): mostly the quantizer in `src/quant.rs` (`curve`, `search`) and `src/huffman.rs`, about 15% analysis.
 With many threads the serial `allocate` in `src/encoder.rs` limits.
+
+To measure a change of the speed, run `tools/compare.py`: it compares the last commit with the working tree on several Macs, by
+processor cycles, so it works while they do other things. Two copies of the same build came out within 0.3% of each other for each
+mode; take smaller differences for noise. It also checks that the output is the same. Its Macs are M4s and it uses one thread, so
+check large changes on other processors and with more threads as well. Give it only clips that may be copied to those machines.
