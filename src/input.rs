@@ -336,16 +336,7 @@ impl<R: Source> Input<R> {
                     PcmFmt::I8 => pcm.extend(bytes.iter().map(|&b| b as i8 as f32 * (1.0 / 128.0))),
                     PcmFmt::I16Le => {
                         const S: f32 = 1.0 / 32768.0;
-                        let chunks = bytes.chunks_exact(8);
-                        let rem = chunks.remainder();
-                        for b in chunks {
-                            let s0 = i16::from_le_bytes([b[0], b[1]]) as f32 * S;
-                            let s1 = i16::from_le_bytes([b[2], b[3]]) as f32 * S;
-                            let s2 = i16::from_le_bytes([b[4], b[5]]) as f32 * S;
-                            let s3 = i16::from_le_bytes([b[6], b[7]]) as f32 * S;
-                            pcm.extend_from_slice(&[s0, s1, s2, s3]);
-                        }
-                        pcm.extend(rem.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 * S));
+                        pcm.extend(bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 * S));
                     }
                     PcmFmt::I16Be => pcm.extend(bytes.chunks_exact(2).map(|b| i16::from_be_bytes([b[0], b[1]]) as f32 * (1.0 / 32768.0))),
                     PcmFmt::I24Le => {

@@ -166,7 +166,8 @@ independent and regular if every granule evaluates the same candidates. It would
 together, or use clearly less energy, with the same output.
 
 ## Safety
-- Safe Rust, except the C boundary. `unsafe` is denied elsewhere by lint. SIMD comes from the compiler.
+- Safe Rust, except the C boundary and `src/arch`. `unsafe` is denied elsewhere by lint. SIMD comes from the compiler;
+  where it does not, the intrinsics are in `src/arch`, each with a plain fallback, a proptest that compares the two, and Miri.
 - Panics are caught at the C boundary and returned as errors.
 - Fuzz every public entry point; check output with several independent decoders.
 

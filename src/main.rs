@@ -18,7 +18,7 @@ const HELP: &str = "usage: velvetmp3 [options] IN [OUT.mp3]
   -a KBPS      average bitrate, 32 to 320
   -r HZ        sample rate of the output: 32000 44100 48000; default: that of the input where possible
   -m           mix stereo down to mono
-  -t THREADS   default: all processor cores
+  -t THREADS   default: the fast processor cores; with -o FOLDER, all of them
   --live       delay the output by about one second instead of six, at a small loss in quality
   -o FOLDER    encode any number of files into a folder, one per processor core at a time
   -v           show statistics
@@ -191,6 +191,7 @@ fn run() -> Result<()> {
     let mut files = Vec::new();
     let mut folder = None;
     let mut o = Options::default();
+    let mut asked = false; // for a number of threads
     let (s, tag) = (&mut o.settings, &mut o.tag);
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
@@ -220,7 +221,10 @@ fn run() -> Result<()> {
             }
             "-V" => s.mode = Mode::Vbr(number(value())?),
             "-r" => s.output_rate = Some(number(value())?),
-            "-t" => s.threads = number(value())?,
+            "-t" => {
+                s.threads = number(value())?;
+                asked = true;
+            }
             "-m" => o.mono = true,
             "-v" => o.verbose = true,
             "-q" => o.quiet = true,
@@ -262,7 +266,47 @@ fn run() -> Result<()> {
         _ => return Err(HELP.into()),
     };
     guard(&output, &[identity(input).filter(|_| !is_dash(input))], identity)?;
+    // A file of a few seconds is done before the answer would pay.
+    let small = std::fs::metadata(input).is_ok_and(|m| m.is_file() && m.len() < 4 << 20);
+    if !asked && !small {
+        o.settings.threads = fast_cores(o.settings.threads);
+    }
     encode(input, &output, &o)
+}
+
+/// How many of the `all` processor cores are of the fast kind, for one file on many threads.
+///
+/// What the threads do together ends when the slowest of them is done, so the slow cores of a processor with two
+/// kinds cost more than they give: 16 fast and 4 slow cores took a tenth longer with 20 threads than with 16.
+/// Files side by side do not wait for each other, and use every core. The standard library knows only the number
+/// of all cores, so the system is asked. Any doubt gives `all`.
+fn fast_cores(all: usize) -> usize {
+    let found = if cfg!(target_os = "macos") {
+        // about two milliseconds
+        std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.perflevel0.logicalcpu"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|text| text.trim().parse().ok())
+    } else if cfg!(target_os = "linux") {
+        // "0-7,16-23": the processors of the fast kind, where there are two kinds
+        std::fs::read_to_string("/sys/devices/cpu_core/cpus").ok().and_then(|text| {
+            text.trim().split(',').map(|part| {
+                let (from, to) = part.split_once('-').unwrap_or((part, part));
+                Some(to.parse::<usize>().ok()?.checked_sub(from.parse().ok()?)? + 1)
+            })
+            .sum()
+        })
+    } else {
+        None
+    };
+    match found {
+        Some(n) if (1..=all).contains(&n) => n,
+        _ => all,
+    }
 }
 
 /// Encodes files side by side, each with one thread: that is the fastest way.
@@ -319,7 +363,7 @@ fn encode(input: &Path, output: &Path, o: &Options) -> Result<()> {
     if is_dash(output) && io::stdout().is_terminal() {
         return Err("an MP3 file does not go to a terminal: name a file, or send the output to a file or a program".into());
     }
-    let from: Box<dyn Source> = if is_dash(input) {
+    let from: Box<dyn Source + Send> = if is_dash(input) {
         Box::new(BufReader::with_capacity(1 << 18, io::stdin()))
     } else {
         Box::new(BufReader::with_capacity(1 << 18, File::open(input).map_err(|e| format!("{input_name}: {e}"))?))
@@ -349,27 +393,57 @@ fn encode(input: &Path, output: &Path, o: &Options) -> Result<()> {
     let (mut pcm, mut out) = (Vec::new(), Vec::new());
     let mut frames = 0u64;
     let mut shown = start;
-    loop {
-        audio.read(if s.live { 4096 } else { 1 << 18 }, &mut pcm).map_err(|e| format!("{input_name}: {e}"))?;
-        if pcm.is_empty() {
-            break;
-        }
-        frames += (pcm.len() / audio.channels) as u64;
+    let (block, width) = (if s.live { 4096 } else { 1 << 18 }, if mono { 1 } else { audio.channels });
+    let mut read = move |pcm: &mut Vec<f32>| -> Result<()> {
+        audio.read(block, pcm).map_err(|e| format!("{}: {e}", input.display()))?;
         if mono {
-            pcm = pcm.chunks_exact(2).map(|x| 0.5 * (x[0] + x[1])).collect();
+            *pcm = pcm.chunks_exact(2).map(|x| 0.5 * (x[0] + x[1])).collect();
         }
-        e.push_interleaved(&pcm, &mut out).map_err(|e| e.to_string())?;
-        to.write(&out).map_err(fail)?;
-        if let (Output::Pipe(p), true) = (&mut to, s.live) {
-            p.flush().map_err(fail)?;
+        Ok(())
+    };
+    // With several threads, a file is read and turned into samples beside the encoder, one block ahead. Not a
+    // pipe: nothing may wait for it when the output fails.
+    let beside = s.threads > 1 && !s.live && !is_dash(input);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut next: Box<dyn FnMut(&mut Vec<f32>) -> Result<()> + '_> = if beside {
+            let (send, blocks) = std::sync::mpsc::sync_channel::<Result<Vec<f32>>>(1);
+            let (back, used) = std::sync::mpsc::channel::<Vec<f32>>();
+            scope.spawn(move || loop {
+                let mut pcm = used.try_recv().unwrap_or_default();
+                let block = read(&mut pcm).map(|()| pcm);
+                let last = block.as_ref().map_or(true, |b| b.is_empty());
+                if send.send(block).is_err() || last {
+                    break;
+                }
+            });
+            Box::new(move |pcm| {
+                let _ = back.send(std::mem::take(pcm)); // its memory, for a later block
+                *pcm = blocks.recv().map_err(|_| format!("{input_name}: reading stopped"))??;
+                Ok(())
+            })
+        } else {
+            Box::new(read)
+        };
+        loop {
+            next(&mut pcm)?;
+            if pcm.is_empty() {
+                break;
+            }
+            frames += (pcm.len() / width) as u64;
+            e.push_interleaved(&pcm, &mut out).map_err(|e| e.to_string())?;
+            to.write(&out).map_err(fail)?;
+            if let (Output::Pipe(p), true) = (&mut to, s.live) {
+                p.flush().map_err(fail)?;
+            }
+            out.clear();
+            if !quiet && io::stderr().is_terminal() && shown.elapsed().as_secs_f32() > 0.5 {
+                shown = std::time::Instant::now();
+                let done = all.map_or(String::new(), |a| format!("{:3.0}%, ", 100.0 * frames as f64 / a.max(1) as f64));
+                eprint!("\r{done}{:.0}x real time ", seconds(frames) / start.elapsed().as_secs_f64());
+            }
         }
-        out.clear();
-        if !quiet && io::stderr().is_terminal() && shown.elapsed().as_secs_f32() > 0.5 {
-            shown = std::time::Instant::now();
-            let done = all.map_or(String::new(), |a| format!("{:3.0}%, ", 100.0 * frames as f64 / a.max(1) as f64));
-            eprint!("\r{done}{:.0}x real time ", seconds(frames) / start.elapsed().as_secs_f64());
-        }
-    }
+        Ok(())
+    })?;
     let end = e.finish(&mut out);
     to.write(&out).map_err(fail)?;
     match to {
@@ -407,6 +481,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fast_cores_are_some_of_all() {
+        for all in [1, 2, 8, 1000] {
+            assert!((1..=all).contains(&fast_cores(all)));
+        }
+    }
 
     #[test]
     fn only_addresses_are_links() {

@@ -26,6 +26,7 @@ extern crate alloc;
 
 #[cfg(all(feature = "apple", target_vendor = "apple"))]
 mod apple;
+mod arch;
 mod bits;
 mod encoder;
 mod fft;

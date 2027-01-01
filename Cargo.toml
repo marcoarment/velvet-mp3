@@ -20,8 +20,11 @@ path = "src/main.rs"
 required-features = ["std"]
 
 [features]
-default = ["std"]
+default = ["std", "rayon"]
 std = []
+# A pool of threads that lasts from chunk to chunk; the only dependency. Without it the threads are started for
+# each step, which is about a quarter slower with many threads. The output is the same.
+rayon = ["std", "dep:rayon"]
 # Kept for compatibility; the deeper rate-distortion search is now always enabled.
 quality = []
 # Experimental and off by default: Accelerate and Metal on Apple targets. Its output differs from the
@@ -29,6 +32,14 @@ quality = []
 apple = ["std"]
 # Read parameters from the environment: PSY_PARAMS and ENC_PARAMS, as "name=value,...".
 tune = ["std"]
+
+[dependencies]
+rayon = { version = "1.10", optional = true }
+
+# Only for the tests of src/arch, which compare each vector function with its plain fallback.
+# Later versions need a newer Rust than 1.82.
+[dev-dependencies]
+proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
 
 [lints.clippy]
 excessive_precision = "allow"

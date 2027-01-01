@@ -985,43 +985,13 @@ impl Granule {
         let rs = root.chunks_exact(4);
         let rem_x = xs.remainder();
         let rem_r = rs.remainder();
+        let whole = n - rem_x.len();
 
         // Single-book `[u8; 256]` Huffman bit estimate per max class (256 B L1 table vs 4 KB `w` tables;
         // `finish()` still runs 100% exact multi-book `huffman::plan`).
         let (n_sum, l_sum, r_bits): (f32, f32, u32) = match max_est {
             1 => {
-                let s2 = step * step;
-                let step_bits = step.to_bits();
-                let s2_bits = s2.to_bits();
-                let mut noise = [0f32; 4];
-                let mut left = [0f32; 4];
-                let mut pq = 0u32;
-                for (ax, r) in xs.zip(rs) {
-                    let mut mask = [0u32; 4];
-                    for k in 0..4 {
-                        mask[k] = 0u32.wrapping_sub((fma(r[k], inv, round) >= 1.0) as u32);
-                    }
-                    let mut yv = [0f32; 4];
-                    for k in 0..4 {
-                        yv[k] = f32::from_bits(step_bits & mask[k]);
-                    }
-                    let mut l2 = [0f32; 4];
-                    for k in 0..4 {
-                        l2[k] = f32::from_bits(s2_bits & mask[k]);
-                    }
-                    let mut dv = [0f32; 4];
-                    for k in 0..4 {
-                        dv[k] = ax[k] - yv[k];
-                    }
-                    for k in 0..4 {
-                        noise[k] = fma(dv[k], dv[k], noise[k]);
-                    }
-                    for k in 0..4 {
-                        left[k] += l2[k];
-                    }
-                    let qi = (((mask[0] & 8) | (mask[1] & 4)) | ((mask[2] & 2) | (mask[3] & 1))) as usize;
-                    pq += PAIR_QUAD1[qi];
-                }
+                let (noise, left, pq) = crate::arch::ones(&abs_x[..whole], &root[..whole], inv, round, step, &PAIR_QUAD1);
                 if rem_x.is_empty() {
                     (
                         noise[0] + noise[1] + noise[2] + noise[3],
@@ -1056,33 +1026,8 @@ impl Granule {
                     _ => 13,
                 };
                 let ls = &len_sign[HUFF_BOOK[table] as usize];
-                let mut noise = [0f32; 4];
-                let mut left = [0f32; 4];
-                let (mut b0, mut b1) = (0u32, 0u32);
-                for (ax, r) in xs.zip(rs) {
-                    let mut cv = [0u32; 4];
-                    for k in 0..4 {
-                        cv[k] = (fma(r[k], inv, round) as u32) & 15;
-                    }
-                    let (c0, c1, c2, c3) = (cv[0] as usize, cv[1] as usize, cv[2] as usize, cv[3] as usize);
-                    let pv = [pow43[c0], pow43[c1], pow43[c2], pow43[c3]];
-                    let mut yv = [0f32; 4];
-                    for k in 0..4 {
-                        yv[k] = pv[k] * step;
-                    }
-                    let mut dv = [0f32; 4];
-                    for k in 0..4 {
-                        dv[k] = ax[k] - yv[k];
-                    }
-                    for k in 0..4 {
-                        noise[k] = fma(dv[k], dv[k], noise[k]);
-                    }
-                    for k in 0..4 {
-                        left[k] = fma(yv[k], yv[k], left[k]);
-                    }
-                    b0 += ls[(c0 << 4) | c1] as u32;
-                    b1 += ls[(c2 << 4) | c3] as u32;
-                }
+                let (mut noise, mut left, mut b0) = crate::arch::small(&abs_x[..whole], &root[..whole], inv, round, step, pow43.first_chunk().unwrap(), ls);
+                let b1 = 0u32;
                 if rem_x.len() >= 2 {
                     let c0 = (fma(rem_r[0], inv, round) as usize) & 15;
                     let c1 = (fma(rem_r[1], inv, round) as usize) & 15;
