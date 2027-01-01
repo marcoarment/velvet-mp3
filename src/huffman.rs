@@ -908,8 +908,25 @@ pub fn plan(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Co
 /// The quads start right behind the last value above 1.
 #[cfg(test)]
 fn plan_first(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Coding {
+    plan_first_tail(packed, ix, edges).0
+}
+
+/// Like `plan`, skipping the full quad-start search when the 0/1 tail is short (`<= 24` lines).
+pub fn plan_fast(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> Coding {
+    let (end, first) = extent(ix);
+    if end - first <= 24 {
+        if let Some(c) = plan_at(packed, ix, edges, first, end) {
+            return c;
+        }
+    }
+    plan(packed, ix, edges)
+}
+
+/// Like `plan_first`, also returning the length `end - last_big` of the 0/1 tail.
+pub fn plan_first_tail(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> (Coding, usize) {
     let (end, last_big) = extent(ix);
-    plan_at(packed, ix, edges, last_big, end).or_else(|| plan_at(packed, ix, edges, last_big + 2, end)).unwrap()
+    let c = plan_at(packed, ix, edges, last_big, end).or_else(|| plan_at(packed, ix, edges, last_big + 2, end)).unwrap();
+    (c, end - last_big)
 }
 
 /// Every legal start of the quads is tried; the first of the cheapest wins. Slow: the reference for `plan`.
@@ -928,7 +945,6 @@ fn plan_every(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>) -> 
 }
 
 /// The cheapest regions and tables for pairs up to line `big` and quads from there to `end`. None if the quads do not fit.
-#[cold]
 #[inline(never)]
 fn plan_at(packed: &Packed, ix: &[u16; 576], edges: Option<&[usize; 23]>, big: usize, end: usize) -> Option<Coding> {
     let quads = (end - big).div_ceil(4);

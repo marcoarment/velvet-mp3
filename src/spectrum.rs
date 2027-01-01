@@ -133,24 +133,30 @@ impl Analyzer {
         }
         let mut spread = vec![0.0; np * np];
         let mut norm = vec![0.0; np];
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let mut reach = Vec::with_capacity(np);
         for j in 0..np {
-            let mut sum = 0.0;
             for k in 0..np {
                 let dz = partitions[j].z - partitions[k].z;
                 let loss = if dz >= 0.0 { p.spread_up * dz } else { -p.spread_down * dz };
                 spread[j * np + k] = db(-loss * p.add_exp);
+            }
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            let (lo_r, hi_r) = {
+                let near = |k: &usize| spread[j * np + k] > 3e-4;
+                ((0..np).find(near).unwrap_or(j), (0..np).rfind(near).unwrap_or(j) + 1)
+            };
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            reach.push((lo_r, hi_r));
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
+            let (lo_r, hi_r) = (0, np);
+            let mut sum = 0.0;
+            for k in lo_r..hi_r {
                 sum += spread[j * np + k];
             }
             norm[j] = sum.p_pow(-p.spread_norm / p.add_exp) * partitions[j].trim;
         }
         let tone_offset = partitions.iter().map(|q| p.tone_offset + p.tone_slope * q.z).collect();
-        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
-        let reach = (0..np)
-            .map(|j| {
-                let near = |k: &usize| spread[j * np + k] > 1e-5;
-                ((0..np).find(near).unwrap_or(j), (0..np).rfind(near).unwrap_or(j) + 1)
-            })
-            .collect();
         let line_hz = 0.5 * rate / lines as f32;
         let bands = sfb
             .windows(2)
@@ -484,14 +490,45 @@ impl Analyzer {
         // Pure SIMD map first (zero loop-carried dependency), then tight scalar prefix sum.
         {
             let dst = &mut lpre[1..];
-            for (d, s) in dst.chunks_exact_mut(8).zip(power.chunks_exact(8)) {
-                for k in 0..8 {
-                    d[k] = fast_log2_pos(s[k]);
+            #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+            if nbins > 512 {
+                for (d, s) in dst[..128].chunks_exact_mut(8).zip(power[..128].chunks_exact(8)) {
+                    for k in 0..8 {
+                        d[k] = fast_log2_pos(s[k]);
+                    }
+                }
+                let mut k = 128;
+                while k + 2 <= nbins {
+                    let v = fast_log2_pos(power[k]);
+                    dst[k] = v;
+                    dst[k + 1] = v;
+                    k += 2;
+                }
+                if k < nbins {
+                    dst[k] = fast_log2_pos(power[k]);
+                }
+            } else {
+                for (d, s) in dst.chunks_exact_mut(8).zip(power.chunks_exact(8)) {
+                    for k in 0..8 {
+                        d[k] = fast_log2_pos(s[k]);
+                    }
+                }
+                let rem_start = nbins & !7;
+                for k in rem_start..nbins {
+                    dst[k] = fast_log2_pos(power[k]);
                 }
             }
-            let rem_start = nbins & !7;
-            for k in rem_start..nbins {
-                dst[k] = fast_log2_pos(power[k]);
+            #[cfg(all(feature = "apple", target_vendor = "apple"))]
+            {
+                for (d, s) in dst.chunks_exact_mut(8).zip(power.chunks_exact(8)) {
+                    for k in 0..8 {
+                        d[k] = fast_log2_pos(s[k]);
+                    }
+                }
+                let rem_start = nbins & !7;
+                for k in rem_start..nbins {
+                    dst[k] = fast_log2_pos(power[k]);
+                }
             }
         }
         lpre[0] = 0.0;
@@ -558,43 +595,103 @@ impl Analyzer {
         let p2 = &power[2][..nbins];
         let p3 = &power[3][..nbins];
         let n4 = nbins & !3;
-        let mut base = 0usize;
-        let mut lbuf = [[0f32; 64]; 4];
-        while base < n4 {
-            let chunk = (n4 - base).min(64);
-            let p_ch = [
-                &p0[base..base + chunk],
-                &p1[base..base + chunk],
-                &p2[base..base + chunk],
-                &p3[base..base + chunk],
-            ];
-            for ch in 0..4 {
-                for (d, s) in lbuf[ch][..chunk].chunks_exact_mut(4).zip(p_ch[ch].chunks_exact(4)) {
-                    for l in 0..4 {
-                        d[l] = fast_log2_pos(s[l]);
+        #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
+        let use_stride2 = nbins > 512;
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        let use_stride2 = false;
+        if use_stride2 {
+            let mut lbuf = [[0f32; 64]; 4];
+            for base in (0..128).step_by(64) {
+                let p_ch = [
+                    &p0[base..base + 64],
+                    &p1[base..base + 64],
+                    &p2[base..base + 64],
+                    &p3[base..base + 64],
+                ];
+                for ch in 0..4 {
+                    for (d, s) in lbuf[ch].chunks_exact_mut(4).zip(p_ch[ch].chunks_exact(4)) {
+                        for l in 0..4 {
+                            d[l] = fast_log2_pos(s[l]);
+                        }
                     }
                 }
+                for (k, dst) in lpre[base + 1..base + 65].iter_mut().enumerate() {
+                    let row = [lbuf[0][k], lbuf[1][k], lbuf[2][k], lbuf[3][k]];
+                    for ch in 0..4 {
+                        acc[ch] += row[ch];
+                    }
+                    *dst = acc;
+                }
             }
-            for (k, dst) in lpre[base + 1..base + 1 + chunk].iter_mut().enumerate() {
-                let row = [lbuf[0][k], lbuf[1][k], lbuf[2][k], lbuf[3][k]];
+            let mut k = 128usize;
+            while k + 2 <= nbins {
+                let row = [
+                    fast_log2_pos(p0[k]),
+                    fast_log2_pos(p1[k]),
+                    fast_log2_pos(p2[k]),
+                    fast_log2_pos(p3[k]),
+                ];
                 for ch in 0..4 {
                     acc[ch] += row[ch];
                 }
-                *dst = acc;
+                lpre[k + 1] = acc;
+                for ch in 0..4 {
+                    acc[ch] += row[ch];
+                }
+                lpre[k + 2] = acc;
+                k += 2;
             }
-            base += chunk;
-        }
-        for k in n4..nbins {
-            let row = [
-                fast_log2_pos(p0[k]),
-                fast_log2_pos(p1[k]),
-                fast_log2_pos(p2[k]),
-                fast_log2_pos(p3[k]),
-            ];
-            for ch in 0..4 {
-                acc[ch] += row[ch];
+            if k < nbins {
+                let row = [
+                    fast_log2_pos(p0[k]),
+                    fast_log2_pos(p1[k]),
+                    fast_log2_pos(p2[k]),
+                    fast_log2_pos(p3[k]),
+                ];
+                for ch in 0..4 {
+                    acc[ch] += row[ch];
+                }
+                lpre[k + 1] = acc;
             }
-            lpre[k + 1] = acc;
+        } else {
+            let mut base = 0usize;
+            let mut lbuf = [[0f32; 64]; 4];
+            while base < n4 {
+                let chunk = (n4 - base).min(64);
+                let p_ch = [
+                    &p0[base..base + chunk],
+                    &p1[base..base + chunk],
+                    &p2[base..base + chunk],
+                    &p3[base..base + chunk],
+                ];
+                for ch in 0..4 {
+                    for (d, s) in lbuf[ch][..chunk].chunks_exact_mut(4).zip(p_ch[ch].chunks_exact(4)) {
+                        for l in 0..4 {
+                            d[l] = fast_log2_pos(s[l]);
+                        }
+                    }
+                }
+                for (k, dst) in lpre[base + 1..base + 1 + chunk].iter_mut().enumerate() {
+                    let row = [lbuf[0][k], lbuf[1][k], lbuf[2][k], lbuf[3][k]];
+                    for ch in 0..4 {
+                        acc[ch] += row[ch];
+                    }
+                    *dst = acc;
+                }
+                base += chunk;
+            }
+            for k in n4..nbins {
+                let row = [
+                    fast_log2_pos(p0[k]),
+                    fast_log2_pos(p1[k]),
+                    fast_log2_pos(p2[k]),
+                    fast_log2_pos(p3[k]),
+                ];
+                for ch in 0..4 {
+                    acc[ch] += row[ch];
+                }
+                lpre[k + 1] = acc;
+            }
         }
         // Partition energies `[partition][4]` computed once (disjoint bins).
         let mut energy4 = [[0f32; 4]; 128];

@@ -6,17 +6,17 @@ Music tooltips compare the visible lines at the same actual bitrate. Points that
 
 ## Results at a glance
 
-At **64 kbps CBR** on the balanced set, the four-metric estimate put Velvet at 91.7 LAME-equivalent kbps, FLAME at 87.5, Apple HE-AAC at 90.7 and Opus (VBR) at 106.4. At **128 kbps**, the estimates were 183.6 for Velvet, 171.8 for FLAME and 183.7 for Opus (VBR). The estimates flatten when scores exceed the tested LAME range.
+At **64 kbps CBR** on the balanced set, the four-metric estimate put Velvet at 91.3 LAME-equivalent kbps, FLAME at 87.5, Apple HE-AAC at 90.7 and Opus (VBR) at 106.4. At **128 kbps**, the estimates were 184.4 for Velvet, 171.8 for FLAME and 183.7 for Opus (VBR). The estimates flatten when scores exceed the tested LAME range.
 
-At the **LAME V0 music budget** of 248.7 actual kbps, Velvet V0.212 had lower spectral error and magnitude NMR than LAME on all 32 clips. ViSQOL favored LAME on those same 32 clips. Velvet had the lowest mean CDPAM distance, beating LAME on 26 of 32 clips. Opus had the highest mean ViSQOL and lowest mean Zimtohrli distance. These findings use different metrics from the listener-model results in the project README.
+At the **LAME V0 music budget** of 248.7 actual kbps, Velvet V0.213 had lower spectral error and magnitude NMR than LAME on all 32 clips. ViSQOL favored LAME on those same 32 clips. Velvet had the lowest mean CDPAM distance, beating LAME on 27 of 32 clips. Opus had the highest mean ViSQOL and lowest mean Zimtohrli distance. These findings use different metrics from the listener-model results in the project README.
 
 | LAME budget | Actual kbps | Velvet pts/MB | LAME pts/MB | Opus pts/MB |
 |---|---:|---:|---:|---:|
 | V0 | 248.7 | 7.37 | 7.65 | 7.93 |
 | V2 | 183.0 | 9.70 | 9.94 | 10.75 |
-| V4 | 146.7 | 11.87 | 11.77 | 13.34 |
-| V6 | 109.5 | 15.54 | 14.45 | 17.41 |
-| V8 | 83.9 | 18.22 | 12.64 | 22.31 |
+| V4 | 146.7 | 11.86 | 11.77 | 13.34 |
+| V6 | 109.5 | 15.53 | 14.45 | 17.41 |
+| V8 | 83.9 | 18.20 | 12.64 | 22.31 |
 
 Here pts/MB means ViSQOL points above 1 per million bytes. Higher values reward smaller files, even when absolute quality falls. See the [settings](#music-vbr) and [metric definitions](#interpreting-the-scores) below.
 
@@ -35,12 +35,12 @@ GitHub Pages serves the root of `main`. The home page forwards to the interactiv
 
 ## What was tested
 
-The 30 December 2026 run used agent2, an Apple M5 Max running macOS 27.3.1. Velvet was built from the working tree with default features, `cargo build --locked --release`, rustc 1.101.0. The changes renaming the project and the current model were present. The snapshot is identified below because its base commit alone does not describe it.
+The 31 December 2026 run used agent2, an Apple M5 Max running macOS 27.3.1. Velvet was built from the working tree with default features, `cargo build --locked --release`, rustc 1.101.0. The digests below identify it. All 3,264 files were encoded and scored again. Every LAME, FLAME and Opus score matched the run of 30 December exactly. HE-AAC varied by at most 0.003 in ViSQOL.
 
 | Input | SHA-256 |
 |---|---|
-| Velvet source list¹ | `149fc9dbe6db6a1329846c0bbab844e44759e3986d5e6c8b40360771a9faed40` |
-| Velvet executable | `6238dc8e75995afe0d0779dd213c12a6b3cda746fa17d6d403744c2773e8257b` |
+| Velvet source list¹ | `5134e2124c60188a6175920382b0e0fef7c0df8a371bd276b8e0835f8b18e47b` |
+| Velvet executable | `eadbc98afaba13696095f5097ef93c882d5a0c4e96381c27d7d001c431c15387` |
 | Stock LAME 4.1 beta 1 | `cda276af665e92e66d0589eedd4e63162cca8319be37e47c207a38ea09606fda` |
 | FLAME, 18 December comparison build | `8cb7763250fe21079ca6179a5d23f37bb621c04cc99e7a1cef54f5e81c93a36e` |
 
@@ -62,11 +62,11 @@ The 1,440 music encodes include V0 through V9 for both MP3 encoders, 15 unconstr
 
 | LAME | Mean bytes | Velvet | Opus target (kbps) |
 |---|---:|---:|---:|
-| V0 | 466,310 | V0.212 | 248.004 |
-| V2 | 343,075 | V2.506 | 181.588 |
-| V4 | 275,013 | V4.343 | 144.481 |
-| V6 | 205,392 | V6.554 | 108.008 |
-| V8 | 157,405 | V8.115 | 81.870 |
+| V0 | 466,310 | V0.213 | 248.004 |
+| V2 | 343,075 | V2.501 | 181.588 |
+| V4 | 275,013 | V4.335 | 144.481 |
+| V6 | 205,392 | V6.523 | 108.008 |
+| V8 | 157,405 | V8.092 | 81.870 |
 
 All ten total sizes differ from the corresponding LAME total by less than 0.04%. That guarantee applies only to the full music set. Tags and container overhead have a bigger effect on these short files than on whole songs.
 
@@ -84,7 +84,7 @@ The pipeline decodes MP3 through SoundFile, AAC through Core Audio and Opus thro
 
 The private audio, benchmark tools and comparator executables are external to Velvet. Use the FLAME repository’s measurement scripts in `benchmarks/comparison/run` at revision `7f495df`. Only the measurement helpers and prebuilt comparator executables are used. Keep the encoder clean room intact.
 
-The run used Python 3.11, NumPy 2.4.6, SciPy 1.17.1, SoundFile 0.14.0, soxr 1.2.0, CDPAM 0.0.6 and PyTorch 2.15.0 on MPS. ViSQOL was revision `aeb3559`. For throughput, part of the run used an equivalent vectorized implementation of the gammatone filter bank on agent2. All 24 speech checks and 12 music spot checks gave identical ViSQOL output with the standard binary. For all 1,008 comparable LAME, FLAME and Opus VBR encodes, the four core scores agreed with the published FLAME results to rounding. Keeping the MP3 headers can change the reported lag and byte count. The standard binary works with the scripts below. Zimtohrli was revision `3cd63ca` with Highway `2fb1869`.
+The run used Python 3.11, NumPy 2.4.6, SciPy 1.17.1, SoundFile 0.14.0, soxr 1.2.0, CDPAM 0.0.6 and PyTorch 2.15.0 on MPS. ViSQOL was revision `aeb3559`. For throughput, the run used an equivalent vectorized implementation of the gammatone filter bank on agent2. The standard binary gave identical ViSQOL output for the 21 Velvet files checked, as it had for 24 speech and 12 music files in the earlier run. For all 1,008 comparable LAME, FLAME and Opus VBR encodes, the four core scores agreed with the published FLAME results to rounding. Keeping the MP3 headers can change the reported lag and byte count. The standard binary works with the scripts below. Zimtohrli was revision `3cd63ca` with Highway `2fb1869`.
 
 Set `AUDIO` to the directory containing `clips`, `hold2` and `hold3`, and point `LAME`, `FLAME` and `VELVET` at the CLI binaries by absolute path. Set `VISQOL_HOME` to the checkout with `bazel-bin/visqol` and its model. Set `FLAME_REPO`, `ZIM_REPO` and `HIGHWAY` to the respective checkouts. Run from the Velvet project root in the scoring environment.
 
