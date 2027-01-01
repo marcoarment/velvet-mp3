@@ -1,5 +1,5 @@
 """Writes src/tables.rs from minimp3 (CC0): Huffman codes, scalefactor bands and the filterbank prototype."""
-import re, subprocess, sys, tempfile
+import re, subprocess, tempfile
 from pathlib import Path
 H = Path(__file__).resolve().parent; src = (H/"minimp3.h").read_text()
 def arr(name): return [int(x) for x in re.search(r"\b"+name+r"\[[^\]]*\]\s*=\s*\{([^}]*)\}", src).group(1).replace("\n", " ").split(",") if x.strip()]
