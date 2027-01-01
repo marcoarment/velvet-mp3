@@ -36,6 +36,11 @@ tune = ["std"]
 [dependencies]
 rayon = { version = "1.10", optional = true }
 
+# Only for the tests of src/arch, which compare each vector function with its plain fallback.
+# Later versions need a newer Rust than 1.82.
+[dev-dependencies]
+proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
+
 [lints.clippy]
 excessive_precision = "allow"
 manual_clamp = "allow" # max and min also turn NaN into a number
