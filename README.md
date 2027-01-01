@@ -74,7 +74,7 @@ A rejected push clears it. After `velvet_finish`, the last output and the header
 In Xcode, choose File → Add Package Dependencies and paste `https://github.com/marcoarment/velvet-mp3`. Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.0")     // the product is "VelvetMP3"
+.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.1")     // the product is "VelvetMP3"
 ```
 
 For macOS 12 and iOS 15 or later, and the simulator. The encoder comes compiled, so Rust is not needed.
@@ -263,7 +263,7 @@ LAME is 4.1 beta, with `-q 2` in CBR as in the quality tests. At its faster defa
 On 40 Apple M4 servers that were doing other work, 90 seconds of music took one thread of Velvet 31% fewer processor cycles than LAME
 at 128 and 320 kbps, and 6 to 10% fewer at `-V 0` and `-V 2`.
 
-These figures are for the current source. Release 0.1.0 is about a third slower: 125 at 128 kbps with one thread of the M6.
+These figures are for version 0.1.1. Version 0.1.0 is about a third slower: 125 at 128 kbps with one thread of the M6.
 
 ## License
 

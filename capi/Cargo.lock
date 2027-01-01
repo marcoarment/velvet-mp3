@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "velvetmp3"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "velvetmp3-c"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "velvetmp3",
 ]
