@@ -171,9 +171,9 @@ show encodes averaging at least 160 kbps. The vertical line marks **LAME V0 at 2
 Velvet V0 averaged 255.8 kbps, so we also tested Velvet V0.213 and Opus at a target of 248.004 kbps
 to match LAME V0’s total file size.
 
-At that size, Velvet had the lowest mean CDPAM distance and spectral error. Opus had the highest
-mean ViSQOL score and the lowest Zimtohrli distance. Only listening tests can tell us which differences
-are audible.
+At that size, Velvet led LAME on all five averages. Velvet had the lowest mean CDPAM and Zimtohrli
+distances, spectral error and magnitude NMR among the three encoders. Opus had the highest mean ViSQOL.
+Only listening tests can tell us which differences are audible.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="benchmarks/music-high-dark.svg">
@@ -196,7 +196,7 @@ across the 32 clips. Opus led on points per MB at all five sizes.
 
 | LAME preset | Mean kbps | Velvet pts/MB | LAME pts/MB | Opus pts/MB |
 |---|---:|---:|---:|---:|
-| V0 | 248.7 | 7.37 | 7.65 | 7.93 |
+| V0 | 248.7 | 7.78 | 7.65 | 7.93 |
 | V2 | 183.0 | 9.70 | 9.94 | 10.75 |
 | V4 | 146.7 | 11.86 | 11.77 | 13.34 |
 | V6 | 109.5 | 15.53 | 14.45 | 17.41 |
@@ -248,22 +248,23 @@ LAME or Helix wins are mostly fast, dense attacks (castanets, hi-hats).
 
 ## Speed
 
-Times faster than real time for one stereo file at 44.1 kHz, ten minutes of music. LAME has one thread:
+Throughput in multiples of real time on an idle Apple M5 Max. We timed the working tree,
+Velvet 0.1.1 and LAME 4.1 beta 1 on the same ten-minute stereo file at 44.1 kHz.
+Each number is the median of [three runs](benchmarks/README.md#speed). LAME used one thread and `-q 2` for CBR.
 
-| | Apple M6, 1 thread | LAME, M6 | 12 threads | Apple M5 Max, 1 thread | LAME, M5 Max | 18 threads |
-|---|---:|---:|---:|---:|---:|---:|
-| `-b 128` | 193 | 120 | 741 | 189 | 117 | 789 |
-| `-b 320` | 174 | 112 | 711 | 172 | 109 | 772 |
-| `-V 0` | 306 | 264 | 1,169 | 300 | 256 | 1,194 |
-| `-V 2` | 326 | 280 | 1,225 | 317 | 268 | 1,238 |
+| Setting | Velvet, 1 thread | 0.1.1, 1 thread | LAME | Velvet, 18 threads | 0.1.1, 18 threads |
+|---|---:|---:|---:|---:|---:|
+| `-b 64` | 218 | 218 | 185 | 781 | 784 |
+| `-b 128` | 195 | 194 | 137 | 781 | 781 |
+| `-b 320` | 176 | 176 | 117 | 765 | 766 |
+| `-a 128` | 220 | 220 | — | 977 | 986 |
+| `-V 0` | 249 | 301 | 252 | 1,093 | 1,150 |
+| `-V 0.213` | 265 | 315 | — | 1,109 | 1,169 |
+| `-V 1` | 312 | 322 | 260 | 1,173 | 1,180 |
+| `-V 2` | 318 | 321 | 265 | 1,185 | 1,187 |
 
-With one thread Velvet MP3 is about 1.6 times as fast as LAME in CBR and 1.2 times in VBR, and it uses the other cores as well.
-LAME is 4.1 beta, with `-q 2` in CBR as in the quality tests. At its faster default it reaches 183 at 128 kbps on the M6.
-
-On 40 Apple M4 servers that were doing other work, 90 seconds of music took one thread of Velvet 31% fewer processor cycles than LAME
-at 128 and 320 kbps, and 6 to 10% fewer at `-V 0` and `-V 2`.
-
-These figures are for version 0.1.1. Version 0.1.0 is about a third slower: 125 at 128 kbps with one thread of the M6.
+On this recording the extra high-frequency detail at V0 cost 17% in single-thread throughput
+and 5% with 18 threads. CBR and ABR throughput stayed within 1% of 0.1.1.
 
 ## License
 
