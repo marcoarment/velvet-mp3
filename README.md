@@ -74,7 +74,7 @@ A rejected push clears it. After `velvet_finish`, the last output and the header
 In Xcode, choose File → Add Package Dependencies and paste `https://github.com/marcoarment/velvet-mp3`. Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.0")     // the product is "VelvetMP3"
+.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.1")     // the product is "VelvetMP3"
 ```
 
 For macOS 12 and iOS 15 or later, and the simulator. The encoder comes compiled, so Rust is not needed.
@@ -147,7 +147,7 @@ We encoded the same eight speech clips, eight music clips and eight clips of spe
 All three MP3 encoders kept the input sample rate. Apple HE-AAC runs through 80 kbps. Opus (VBR) uses the same
 target rates, but its actual bitrate varies with the audio.
 
-At **64 kbps**, Velvet scored about as well as LAME at **92 kbps** across four measures. The first graph
+At **64 kbps**, Velvet scored about as well as LAME at **91 kbps** across four measures. The first graph
 estimates that equivalent bitrate for each encoder. Higher is better. The estimate stops at 320 kbps,
 the highest LAME rate tested.
 
@@ -168,7 +168,7 @@ magnitude noise-to-mask ratio (NMR). FLAME had the lower CDPAM distance. Arrows 
 
 The [music comparison](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music) uses 32 separate stereo excerpts. The graphs below
 show encodes averaging at least 160 kbps. The vertical line marks **LAME V0 at 248.7 kbps**.
-Velvet V0 averaged 255.8 kbps, so we also tested Velvet V0.212 and Opus at a target of 248.004 kbps
+Velvet V0 averaged 255.8 kbps, so we also tested Velvet V0.213 and Opus at a target of 248.004 kbps
 to match LAME V0’s total file size.
 
 At that size, Velvet had the lowest mean CDPAM distance and spectral error. Opus had the highest
@@ -198,13 +198,13 @@ across the 32 clips. Opus led on points per MB at all five sizes.
 |---|---:|---:|---:|---:|
 | V0 | 248.7 | 7.37 | 7.65 | 7.93 |
 | V2 | 183.0 | 9.70 | 9.94 | 10.75 |
-| V4 | 146.7 | 11.87 | 11.77 | 13.34 |
-| V6 | 109.5 | 15.54 | 14.45 | 17.41 |
-| V8 | 83.9 | 18.22 | 12.64 | 22.31 |
+| V4 | 146.7 | 11.86 | 11.77 | 13.34 |
+| V6 | 109.5 | 15.53 | 14.45 | 17.41 |
+| V8 | 83.9 | 18.20 | 12.64 | 22.31 |
 
 ### Listener model results
 
-A separate test used 78 to 80 clips per bitrate that were never used for tuning. They include music of many kinds,
+A separate test used 77 to 80 clips per bitrate that were never used for tuning. They include music of many kinds,
 known problem clips, single instruments and speech in stereo and mono. LAME is version 4.1 beta with `-q 2`.
 
 The score is a blend of 15 measures fitted to the listening tests of ODAQ, in points on a scale from 0 to 100. Twice the bitrate
@@ -213,32 +213,34 @@ on which Velvet MP3 is ahead.
 
 | kbps | points | clips | | kbps | points | clips |
 |---:|---:|---:|---|---:|---:|---:|
-| 32 | +11.0 | 70 of 78 | | 112 | +11.6 | 78 of 78 |
-| 40 | +18.0 | 75 of 77 | | 128 | +14.1 | 77 of 77 |
-| 48 | +23.5 | 79 of 80 | | 160 | +15.6 | 80 of 80 |
-| 56 | +22.5 | 78 of 78 | | 192 | +13.1 | 78 of 78 |
-| 64 | +21.2 | 78 of 78 | | 224 | +12.2 | 78 of 78 |
-| 80 | +18.0 | 78 of 78 | | 256 | +11.3 | 78 of 78 |
-| 96 | +15.1 | 77 of 77 | | 320 | +12.2 | 77 of 77 |
+| 32 | +12.8 | 71 of 78 | | 112 | +12.0 | 78 of 78 |
+| 40 | +19.4 | 75 of 77 | | 128 | +14.2 | 77 of 77 |
+| 48 | +24.9 | 79 of 80 | | 160 | +15.3 | 80 of 80 |
+| 56 | +23.9 | 78 of 78 | | 192 | +12.7 | 78 of 78 |
+| 64 | +22.4 | 78 of 78 | | 224 | +11.9 | 78 of 78 |
+| 80 | +18.9 | 78 of 78 | | 256 | +11.0 | 78 of 78 |
+| 96 | +15.7 | 77 of 77 | | 320 | +11.9 | 77 of 77 |
 
 LAME had to keep the sample rate of the input here. When it may go down to 24 kHz, where Velvet MP3 cannot follow, the lead
-is gone at 32 kbps (38 of 78 clips) and 8.0 points at 40 kbps.
+shrinks to 1.8 points at 32 kbps (44 of 78 clips) and 9.4 at 40 kbps.
 
-VBR at the sizes of LAME's: `-V 0` +8.0 (90 of 91 clips), `-V 2` +9.5 (89 of 91), `-V 4` +11.7 (90 of 91), `-V 9` +32.8 (91 of 91).
-Against Helix Ultra's VBR, at the same average size from 96 to 200 kbps: +3.8 points, ahead on 414 of 474.
+VBR, with Velvet's quality set so that all files together are as large as LAME's: against `-V 0` +7.7 (90 of 91 clips),
+`-V 2` +8.4 (88 of 91), `-V 4` +10.6 (90 of 91), `-V 9` +39.4 (91 of 91). At the same number Velvet's files are 4 to 7% larger
+than LAME's from `-V 0` to `-V 4`.
+Against Helix Ultra's VBR, at the same average size from 96 to 200 kbps: +3.1 points, ahead on 396 of 474.
 
 A second model that had no part in the tuning (the 2f-model) agrees, on a scale from 0 to 100:
 
 | kbps | LAME | Velvet MP3 |
 |---:|---:|---:|
-| 48 | 35.0 | 43.0 |
-| 64 | 44.9 | 55.2 |
-| 96 | 66.6 | 75.6 |
-| 128 | 80.5 | 88.9 |
-| 192 | 99.4 | 99.6 |
+| 48 | 35.0 | 45.1 |
+| 64 | 44.9 | 57.9 |
+| 96 | 66.6 | 78.8 |
+| 128 | 80.5 | 91.9 |
+| 192 | 99.4 | 99.8 |
 
-Encoding a file five times in a row at 128 kbps, by the same model on 27 tuning clips: LAME falls from 80 to 31 points, Velvet MP3 from 91 to 90,
-as it finds its own values again. With a cut between the generations, which prevents that, LAME falls to 40 and Velvet MP3 to 67.
+Encoding a file five times in a row at 128 kbps, by the same model on 27 tuning clips: LAME falls from 80 to 31 points, Velvet MP3 from 94 to 93,
+as it finds its own values again. With a cut between the generations, which prevents that, LAME falls to 40 and Velvet MP3 to 66.
 
 These are predictions, not ears, and they can miss short moments: a voice made of rapid pulses had the highest score and
 sounded worst, until a listener said so. From 192 kbps up nearly everything is hard to tell from the original anyway. The clips on which
@@ -246,16 +248,22 @@ LAME or Helix wins are mostly fast, dense attacks (castanets, hi-hats).
 
 ## Speed
 
-On an Apple M6, times faster than real time for one stereo file at 44.1 kHz:
+Times faster than real time for one stereo file at 44.1 kHz, ten minutes of music. LAME has one thread:
 
-| | 1 thread | 12 threads |
-|---|---:|---:|
-| `-b 128` | 52 | 238 |
-| `-b 320` | 42 | 213 |
-| `-V 2` | 68 | 393 |
+| | Apple M6, 1 thread | LAME, M6 | 12 threads | Apple M5 Max, 1 thread | LAME, M5 Max | 18 threads |
+|---|---:|---:|---:|---:|---:|---:|
+| `-b 128` | 193 | 120 | 741 | 189 | 117 | 789 |
+| `-b 320` | 174 | 112 | 711 | 172 | 109 | 772 |
+| `-V 0` | 306 | 264 | 1,169 | 300 | 256 | 1,194 |
+| `-V 2` | 326 | 280 | 1,225 | 317 | 268 | 1,238 |
 
-LAME `-q 2`, which has one thread, reaches 148. So for one file on a whole computer, Velvet MP3 is faster, and per core, it is
-three times slower.
+With one thread Velvet MP3 is about 1.6 times as fast as LAME in CBR and 1.2 times in VBR, and it uses the other cores as well.
+LAME is 4.1 beta, with `-q 2` in CBR as in the quality tests. At its faster default it reaches 183 at 128 kbps on the M6.
+
+On 40 Apple M4 servers that were doing other work, 90 seconds of music took one thread of Velvet 31% fewer processor cycles than LAME
+at 128 and 320 kbps, and 6 to 10% fewer at `-V 0` and `-V 2`.
+
+These figures are for version 0.1.1. Version 0.1.0 is about a third slower: 125 at 128 kbps with one thread of the M6.
 
 ## License
 

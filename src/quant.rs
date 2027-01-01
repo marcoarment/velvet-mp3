@@ -318,6 +318,8 @@ struct Curve {
     best_e: i32,
     best_price: f32,
     first: usize,
+    /// Highest index evaluated at stride 1 in CBR/ABR (indices above this up to `STEPS - 1` were stride-4 interpolated).
+    stride1_hi: usize,
     d: [f32; STEPS],
     r: [f32; STEPS],
     width: f32,
@@ -325,7 +327,7 @@ struct Curve {
 
 impl Default for Curve {
     fn default() -> Self {
-        Curve { zero: -200, best_e: i32::MIN, best_price: 0.0, first: STEPS - 1, d: [0.0; STEPS], r: [0.0; STEPS], width: 0.0 }
+        Curve { zero: -200, best_e: i32::MIN, best_price: 0.0, first: STEPS - 1, stride1_hi: STEPS - 1, d: [0.0; STEPS], r: [0.0; STEPS], width: 0.0 }
     }
 }
 
@@ -788,7 +790,7 @@ impl Granule {
                     let energy = g.energy[b];
                     let d_empty = g.distortion(b, energy, 0.0);
                     let r_empty = n as f32 * 0.25;
-                    let mut c = Curve { zero, best_e: i32::MIN, best_price: 0.0, first: STEPS - 1, d: [0.0; STEPS], r: [0.0; STEPS], width: n as f32 };
+                    let mut c = Curve { zero, best_e: i32::MIN, best_price: 0.0, first: STEPS - 1, stride1_hi: STEPS - 1, d: [0.0; STEPS], r: [0.0; STEPS], width: n as f32 };
                     c.d[STEPS - 1] = d_empty;
                     c.r[STEPS - 1] = r_empty;
                     if is_cbr_long {
@@ -1133,6 +1135,7 @@ impl Granule {
         c.best_e = i32::MIN;
         c.best_price = 0.0;
         c.first = STEPS - 1;
+        c.stride1_hi = STEPS - 1;
         c.width = n as f32;
         c.d[STEPS - 1] = self.distortion(b, energy, 0.0);
         c.r[STEPS - 1] = n as f32 * 0.25; // empty quads, if anything follows
@@ -1265,7 +1268,10 @@ impl Granule {
             while mask != 0 {
                 let k = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                if k > prev + 1 {
+                if k == prev + 2 {
+                    c.d[prev + 1] = math::sqrt32(c.d[prev] * c.d[k]);
+                    c.r[prev + 1] = 0.5 * (c.r[prev] + c.r[k]);
+                } else if k > prev + 2 {
                     let span = (k - prev) as f32;
                     let (mut dv, mut rv) = (c.d[prev], c.r[prev]);
                     let dr = (c.r[k] - rv) / span;
@@ -1317,6 +1323,7 @@ impl Granule {
                 }
             }
         }
+        c.stride1_hi = i;
         while i >= 1 {
             i -= 1;
             let e = zero - (STEPS - 1 - i) as i32;
@@ -1363,7 +1370,41 @@ impl Granule {
             let mut n = 1usize;
             let mut prev_dd = 0.0f32;
             let mut prev_dr = 0.0f32;
-            for (&pd, &pr) in c.d[first..STEPS - 1].iter().zip(&c.r[first..STEPS - 1]).rev() {
+            // Skip interpolated stride-4 midpoints above `c.stride1_hi` when building the convex hull.
+            let s1 = c.stride1_hi.clamp(first, STEPS - 1);
+            let mut k = STEPS - 1;
+            while k >= s1 + 4 {
+                k -= 4;
+                let (pd, pr) = (c.d[k], c.r[k]);
+                if pd >= top_d {
+                    continue;
+                }
+                if pr <= top_r {
+                    loop {
+                        n -= 1;
+                        if n == 0 {
+                            break;
+                        }
+                        (top_d, top_r, prev_dd, prev_dr) = hull[(n - 1) & 63];
+                        if pr > top_r {
+                            break;
+                        }
+                    }
+                }
+                let mut cur_dd = top_d - pd;
+                let mut cur_dr = pr - top_r;
+                while n > 1 && prev_dd * cur_dr <= cur_dd * prev_dr {
+                    n -= 1;
+                    (top_d, top_r, prev_dd, prev_dr) = hull[(n - 1) & 63];
+                    cur_dd = top_d - pd;
+                    cur_dr = pr - top_r;
+                }
+                hull[n & 63] = (pd, pr, cur_dd, cur_dr);
+                (top_d, top_r, prev_dd, prev_dr) = (pd, pr, cur_dd, cur_dr);
+                n += 1;
+            }
+            let hi_s1 = k.max(first);
+            for (&pd, &pr) in c.d[first..hi_s1].iter().zip(&c.r[first..hi_s1]).rev() {
                 if pd >= top_d {
                     continue;
                 }
@@ -1480,19 +1521,12 @@ impl Granule {
 
     /// Like `fit`, writing directly into `c` to avoid copying 1.25 KB `Choice` up the call stack.
     pub fn fit_into(&self, price: f32, full: bool, c: &mut Choice) {
-        let (mut band_state, mut d_band) = self.fit_unpolished_into(price, full, c);
-        if full && price < 1e8 && c.distortion.is_finite() {
-            #[cfg(all(feature = "apple", target_vendor = "apple"))]
-            if self.curves.is_empty() && self.prebaked.is_some() {
-                let mut item = [(self, c, price, &mut band_state, &mut d_band)];
-                Granule::polish_batch_gpu(&mut item);
-                return;
-            }
-            for _ in 0..POLISH {
-                if !self.polish(c, price, &mut band_state, &mut d_band) {
-                    break;
-                }
-            }
+        let (_band_state, _d_band) = self.fit_unpolished_into(price, full, c);
+        #[cfg(all(feature = "apple", target_vendor = "apple"))]
+        if full && price < 1e8 && c.distortion.is_finite() && self.curves.is_empty() && self.prebaked.is_some() {
+            let (mut band_state, mut d_band) = (_band_state, _d_band);
+            let mut item = [(self, c, price, &mut band_state, &mut d_band)];
+            Granule::polish_batch_gpu(&mut item);
         }
     }
 
@@ -1559,14 +1593,7 @@ impl Granule {
     #[cfg(test)]
     pub fn search(&self, price: f32, full: bool) -> Choice {
         let mut c = Choice::default();
-        let (mut st, mut db) = self.search_unpolished_into(price, full, &mut c);
-        if full && price < 1e8 && c.distortion.is_finite() {
-            for _ in 0..POLISH {
-                if !self.polish(&mut c, price, &mut st, &mut db) {
-                    break;
-                }
-            }
-        }
+        let _ = self.search_unpolished_into(price, full, &mut c);
         c
     }
 
@@ -1699,7 +1726,9 @@ impl Granule {
         let mut top_e = -UNITY;
         let mut min_coded_e = 255 - UNITY;
         for c in &self.curves {
-            let be = if c.first == STEPS - 1 {
+            let be = if c.best_price == price {
+                c.best_e
+            } else if c.first == STEPS - 1 {
                 c.zero
             } else {
                 let mut bk = STEPS - 1;
@@ -1991,8 +2020,353 @@ impl Granule {
         Some(PendingPolishBatch { pending, long_idx })
     }
 
+    /// Fast untrimmed band polish executed BEFORE `trim_fused`, so all trimming happens once on winning scalefactors.
+    #[allow(clippy::too_many_arguments)]
+    fn polish_notrim(
+        &self,
+        c: &mut Choice,
+        price: f32,
+        band_state: &mut [(f32, f32); 39],
+        band_step: &mut [f32; 39],
+        band_max: &mut [u16; 39],
+        d_band: &mut [f32; 39],
+        short_tail: &mut bool,
+    ) -> bool {
+        if !c.distortion.is_finite() {
+            return false;
+        }
+        let short = self.layout.block == Block::Short;
+        let (split, n) = if short { (18, 36) } else { (11, 21) };
+        let slen = SLEN[c.compress as usize];
+        let mut t_sf = c.sf;
+        let mut saved_ix = [0u16; LINES];
+        let mut changed_mask = 0u64;
+        let mut new_state = [(0f32, 0f32); 39];
+        let mut new_d_band = [0f32; 39];
+        let mut new_step = [0f32; 39];
+        let mut new_max = [0u16; 39];
+        let mut buf_a = [0u16; 192];
+        let mut buf_b = [0u16; 192];
+        let (mut values, mut spare) = (&mut buf_a, &mut buf_b);
+        let packed = &self.tables.packed;
+        let cuts = self.cuts(&c.coding);
+        let big = c.coding.big_values * 2;
+        for b in 0..self.layout.nbands {
+            let start = self.layout.edges[b];
+            let end = self.layout.edges[b + 1];
+            let len = end - start;
+            let table = if start >= big {
+                None
+            } else {
+                Some(c.coding.table[(start >= cuts[0]) as usize + (start >= cuts[1]) as usize])
+            };
+            let cur_exp = self.exponent_sf(c, &t_sf, b);
+            let cur_bits = if band_state[b].1 > 0.0 {
+                packed.bits_near(&c.ix[start..end], table)
+            } else {
+                packed.zero_bits(len, table)
+            };
+            let mut best = d_band[b] + price * cur_bits as f32;
+            let mut best_st = band_state[b];
+            let mut best_db = d_band[b];
+            let mut best_step = band_step[b];
+            let mut best_max = band_max[b];
+            let (mut found, sf) = (None, t_sf[b.min(38)]);
+            if band_state[b].1 > 0.0 {
+                let d_empty = self.curves[b].d[STEPS - 1];
+                let j = d_empty + price * packed.zero_bits(len, table) as f32;
+                if j < best {
+                    best = j;
+                    best_st = (self.energy[b], 0.0);
+                    best_db = d_empty;
+                    best_step = 0.0;
+                    best_max = 0;
+                    values[..len].fill(0);
+                    found = Some(sf);
+                }
+            }
+            if b < n {
+                let most = (1i32 << slen[(b >= split) as usize]) - 1;
+                let limit = self.expected(b, cur_exp, price) + price * self.tables.shape.spare_band;
+                let zero_b = self.curves[b].zero;
+                for up in [-1i32, 1] {
+                    for by in 1..=2 {
+                        let v = sf as i32 + up * by;
+                        if v < 0 || v > most {
+                            break;
+                        }
+                        t_sf[b] = v as u8;
+                        let e = self.exponent_sf(c, &t_sf, b);
+                        if e >= zero_b {
+                            if up < 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        if self.expected(b, e, price) > limit {
+                            if by > 1 {
+                                break;
+                            }
+                            continue;
+                        }
+                        let (j, st, db, step_v, max_v) = self.code_band_notrim(b, e, table, price, best, spare);
+                        if j < best {
+                            best = j;
+                            best_st = st;
+                            best_db = db;
+                            best_step = step_v;
+                            best_max = max_v;
+                            found = Some(v as u8);
+                            core::mem::swap(&mut values, &mut spare);
+                        } else if by > 1 {
+                            break;
+                        }
+                    }
+                }
+                t_sf[b] = found.unwrap_or(sf);
+            }
+            if found.is_some() {
+                saved_ix[start..end].copy_from_slice(&c.ix[start..end]);
+                c.ix[start..end].copy_from_slice(&values[..len]);
+                new_state[b] = best_st;
+                new_d_band[b] = best_db;
+                new_step[b] = best_step;
+                new_max[b] = best_max;
+                changed_mask |= 1u64 << b;
+            }
+        }
+        let cost = |c: &Choice| c.distortion + price * c.bits as f32;
+        if changed_mask != 0 {
+            let mut d = 0.0f32;
+            for b in 0..self.layout.nbands {
+                d += if (changed_mask & (1u64 << b)) != 0 { new_d_band[b] } else { d_band[b] };
+            }
+            let (coding, tail_len) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.long_edges);
+            let bits = coding.bits + self.scalefactor_bits(c);
+            let distortion = if bits <= MAX_BITS { d } else { f32::INFINITY };
+            if distortion + price * (bits as f32) < cost(c) {
+                c.sf = t_sf;
+                c.coding = coding;
+                c.bits = bits;
+                c.distortion = distortion;
+                *short_tail = tail_len <= 24;
+                let mut m = changed_mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    band_state[b] = new_state[b];
+                    d_band[b] = new_d_band[b];
+                    band_step[b] = new_step[b];
+                    band_max[b] = new_max[b];
+                }
+                return true;
+            } else {
+                let mut m = changed_mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let (start, end) = (self.layout.edges[b], self.layout.edges[b + 1]);
+                    c.ix[start..end].copy_from_slice(&saved_ix[start..end]);
+                }
+            }
+        }
+        false
+    }
+
+    /// Quantize band `b` at `exponent` and count raw Huffman bits without pair-trimming.
+    #[inline(never)]
+    fn code_band_notrim(
+        &self,
+        b: usize,
+        exponent: i32,
+        table: Option<u8>,
+        price: f32,
+        best_j: f32,
+        out: &mut [u16; 192],
+    ) -> (f32, (f32, f32), f32, f32, u16) {
+        let start = self.layout.edges[b];
+        let end = self.layout.edges[b + 1];
+        let e = (exponent + 256).max(0) as usize;
+        let (step, inv) = (self.tables.step[e], self.tables.inverse[e]);
+        let up = self.tables.shape.up;
+        let max_v = (self.peak_root[b] * inv + up) as u32;
+        if max_v > MAX_VALUE as u32 {
+            return (f32::INFINITY, (0.0, 0.0), f32::INFINITY, 0.0, 0);
+        }
+        let out = &mut out[..end - start];
+        let abs_x = &self.abs_x[start..end];
+        let root = &self.root[start..end];
+        let pow43 = &self.tables.pow43;
+        let packed = &self.tables.packed;
+        let (mut n0, mut n1) = (0f32, 0f32);
+        let (mut l0, mut l1) = (0f32, 0f32);
+        let max = max_v as u16;
+        if max_v == 0 {
+            out.fill(0);
+            for x in abs_x.chunks_exact(2) {
+                n0 += x[0] * x[0];
+                n1 += x[1] * x[1];
+            }
+            let st = (n0 + n1, 0.0);
+            let dist = self.distortion(b, st.0, 0.0);
+            let bits = packed.zero_bits(out.len(), table) as f32;
+            return (dist + price * bits, st, dist, 0.0, 0);
+        } else if max_v == 1 {
+            let s2 = step * step;
+            let step_bits = step.to_bits();
+            let s2_bits = s2.to_bits();
+            let mut q4 = out.chunks_exact_mut(4);
+            let r4 = root.chunks_exact(4);
+            let x4 = abs_x.chunks_exact(4);
+            let (r_rem, x_rem) = (r4.remainder(), x4.remainder());
+            for ((q, r), x) in (&mut q4).zip(r4).zip(x4) {
+                let mut qv = [0u32; 4];
+                let mut e2 = [0f32; 4];
+                let mut l2 = [0f32; 4];
+                for k in 0..4 {
+                    let is_one = r[k] * inv + up >= 1.0;
+                    qv[k] = is_one as u32;
+                    let mask = 0u32.wrapping_sub(is_one as u32);
+                    let y = f32::from_bits(step_bits & mask);
+                    let e = x[k] - y;
+                    e2[k] = e * e;
+                    l2[k] = f32::from_bits(s2_bits & mask);
+                }
+                q[0] = qv[0] as u16;
+                q[1] = qv[1] as u16;
+                q[2] = qv[2] as u16;
+                q[3] = qv[3] as u16;
+                n0 += e2[0];
+                n1 += e2[1];
+                n0 += e2[2];
+                n1 += e2[3];
+                l0 += l2[0];
+                l1 += l2[1];
+                l0 += l2[2];
+                l1 += l2[3];
+            }
+            let q_rem = q4.into_remainder();
+            if q_rem.len() >= 2 {
+                let q0 = (r_rem[0] * inv + up) as u16;
+                let q1 = (r_rem[1] * inv + up) as u16;
+                q_rem[0] = q0;
+                q_rem[1] = q1;
+                let y0 = if q0 != 0 { step } else { 0.0 };
+                let y1 = if q1 != 0 { step } else { 0.0 };
+                let e0 = x_rem[0] - y0;
+                let e1 = x_rem[1] - y1;
+                n0 += e0 * e0;
+                n1 += e1 * e1;
+                l0 += if q0 != 0 { s2 } else { 0.0 };
+                l1 += if q1 != 0 { s2 } else { 0.0 };
+            }
+        } else {
+            let mut q4 = out.chunks_exact_mut(4);
+            let r4 = root.chunks_exact(4);
+            let x4 = abs_x.chunks_exact(4);
+            let (r_rem, x_rem) = (r4.remainder(), x4.remainder());
+            for ((q, r), x) in (&mut q4).zip(r4).zip(x4) {
+                let mut qv = [0u32; 4];
+                for k in 0..4 {
+                    qv[k] = (r[k] * inv + up) as u32;
+                }
+                q[0] = qv[0] as u16;
+                q[1] = qv[1] as u16;
+                q[2] = qv[2] as u16;
+                q[3] = qv[3] as u16;
+                let pv = [
+                    pow43[qv[0] as usize & (POWERS - 1)],
+                    pow43[qv[1] as usize & (POWERS - 1)],
+                    pow43[qv[2] as usize & (POWERS - 1)],
+                    pow43[qv[3] as usize & (POWERS - 1)],
+                ];
+                let mut e2 = [0f32; 4];
+                let mut y2 = [0f32; 4];
+                for k in 0..4 {
+                    let y = pv[k] * step;
+                    let e = x[k] - y;
+                    e2[k] = e * e;
+                    y2[k] = y * y;
+                }
+                n0 += e2[0];
+                n1 += e2[1];
+                n0 += e2[2];
+                n1 += e2[3];
+                l0 += y2[0];
+                l1 += y2[1];
+                l0 += y2[2];
+                l1 += y2[3];
+            }
+            let q_rem = q4.into_remainder();
+            if q_rem.len() >= 2 {
+                let q0 = (r_rem[0] * inv + up) as u16;
+                let q1 = (r_rem[1] * inv + up) as u16;
+                q_rem[0] = q0;
+                q_rem[1] = q1;
+                let y0 = pow43[q0 as usize & (POWERS - 1)] * step;
+                let y1 = pow43[q1 as usize & (POWERS - 1)] * step;
+                let e0 = x_rem[0] - y0;
+                let e1 = x_rem[1] - y1;
+                n0 += e0 * e0;
+                n1 += e1 * e1;
+                l0 += y0 * y0;
+                l1 += y1 * y1;
+            }
+        }
+        let st = (n0 + n1, l0 + l1);
+        let dist = self.distortion(b, st.0, st.1);
+        if dist + price * packed.zero_bits(out.len(), table) as f32 >= best_j {
+            return (f32::INFINITY, (0.0, 0.0), f32::INFINITY, 0.0, 0);
+        }
+        let chosen_table = match table {
+            Some(t) if huffman::can_code(t, max) => Some(t),
+            None if max <= 1 => None,
+            _ => Some(packed.best_table_with_max(out, max).0),
+        };
+        let raw_bits: u32 = match chosen_table {
+            Some(0) => 0,
+            Some(t) => {
+                let book = HUFF_BOOK[t as usize] as usize;
+                let ls = &packed.len_sign[book];
+                let lin = if t >= 16 { LINBITS[t as usize] as u32 } else { 0 };
+                let mut rb = 0u32;
+                if max_v < 15 {
+                    for p in out.chunks_exact(2) {
+                        rb += ls[((p[0] as usize) << 4) | (p[1] as usize)] as u32;
+                    }
+                } else {
+                    for p in out.chunks_exact(2) {
+                        let (a, c) = (p[0], p[1]);
+                        rb += ls[((a.min(15) as usize) << 4) | (c.min(15) as usize)] as u32
+                            + lin * ((a > 14) as u32 + (c > 14) as u32);
+                    }
+                }
+                rb
+            }
+            None => {
+                let mut rb = 0u32;
+                let mut ch = out.chunks_exact(4);
+                for q in &mut ch {
+                    let v = ((q[0] << 3) | (q[1] << 2) | (q[2] << 1) | q[3]) as usize & 15;
+                    rb += QUAD_BITS[0][v] as u32;
+                }
+                let rem = ch.remainder();
+                if !rem.is_empty() {
+                    let mut v = 0usize;
+                    for (off, &qv) in rem.iter().enumerate() {
+                        v |= (qv as usize) << (3 - off);
+                    }
+                    rb += QUAD_BITS[0][(v >> (4 - rem.len())) & 15] as u32;
+                }
+                rb
+            }
+        };
+        (dist + price * raw_bits as f32, st, dist, step, max)
+    }
+
     /// Changes scalefactors one by one where the actual Huffman tables make that worthwhile, then the gain.
     /// False if nothing helped.
+    #[cfg_attr(not(all(feature = "apple", target_vendor = "apple")), allow(dead_code))]
     fn polish(&self, c: &mut Choice, price: f32, band_state: &mut [(f32, f32); 39], d_band: &mut [f32; 39]) -> bool {
         if !c.distortion.is_finite() {
             return false;
@@ -2920,8 +3294,12 @@ impl Granule {
         if self.tables.shape.lift > 0.0 {
             self.lift(c, price, band_state, &mut steps, &mut maxima);
         }
-        let (band_step, band_max) = (&steps, &maxima);
-        let mut plan = huffman::plan(&self.tables.packed, &c.ix, self.layout.long_edges);
+        let (mut plan, mut short_tail) = if full {
+            let (p, tl) = huffman::plan_first_tail(&self.tables.packed, &c.ix, self.layout.long_edges);
+            (p, tl <= 24)
+        } else {
+            (huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.long_edges), true)
+        };
         let mut d = 0.0f32;
         let has_curves = self.curves.len() == nbands;
         for (b, &(n, left)) in band_state[..nbands].iter().enumerate() {
@@ -2933,6 +3311,22 @@ impl Granule {
             d_band[b] = db;
             d += db;
         }
+        // Polish scalefactors BEFORE trim_fused using fast untrimmed band scoring (zero eval_trim_pair in polish!).
+        if full && POLISH > 0 && price < 1e8 && has_curves && d.is_finite() {
+            let sf_bits = self.scalefactor_bits(c);
+            let bits = plan.bits + sf_bits;
+            if bits <= MAX_BITS {
+                c.coding = plan;
+                c.bits = bits;
+                c.distortion = d;
+                if self.polish_notrim(c, price, band_state, &mut steps, &mut maxima, d_band, &mut short_tail) {
+                    plan = c.coding;
+                    d = c.distortion;
+                }
+            }
+        }
+        let (band_step, band_max) = (&steps, &maxima);
+        let mut need_optimal_plan = full && !short_tail;
         if full && (plan.big_values > 0 || plan.quads > 0) {
             let mut state2 = *band_state;
             let mut undo: [(u16, u16); 64] = [(0, 0); 64];
@@ -2951,7 +3345,8 @@ impl Granule {
             );
             if saved != 0 {
                 let plan2 = if replan {
-                    huffman::plan(&self.tables.packed, &c.ix, self.layout.long_edges)
+                    need_optimal_plan = false;
+                    huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.long_edges)
                 } else {
                     Coding { bits: (plan.bits as isize - saved) as usize, ..plan }
                 };
@@ -2971,6 +3366,7 @@ impl Granule {
                     *band_state = state2;
                     *d_band = new_d;
                 } else {
+                    need_optimal_plan = !short_tail;
                     for &(idx, old) in undo_overflow.iter().rev() {
                         c.ix[idx as usize] = old;
                     }
@@ -2979,6 +3375,9 @@ impl Granule {
                     }
                 }
             }
+        }
+        if need_optimal_plan {
+            plan = huffman::plan_fast(&self.tables.packed, &c.ix, self.layout.long_edges);
         }
         if full && plan.quads > 0 && self.tables.shape.lift > 0.0 {
             d += self.lift_end(c, price, &mut plan, band_state, d_band);
@@ -3182,6 +3581,12 @@ impl Granule {
         let nq = n.div_ceil(4);
         let (abs_x, root) = (&self.abs_x[start..end], &self.root[start..end]);
         let (peak_x, peak_root) = (self.peak_x[b], self.peak_root[b]);
+        if target.is_some() && highest.is_none() && c.best_e > i32::MIN {
+            let best_inv = self.tables.inverse[(c.best_e + 256).clamp(0, 511) as usize];
+            if peak_root * best_inv + shape.round >= 2.0 {
+                return false;
+            }
+        }
         let ls = &self.tables.packed.len_sign[HUFF_BOOK[1] as usize];
         let p2 = [ls[0x00] as u32, ls[0x01] as u32, ls[0x10] as u32, ls[0x11] as u32];
         let mut best = target.map(|p| {
@@ -3416,6 +3821,9 @@ impl Granule {
             } as f32;
             if d + price * bits < c.d[k] + price * c.r[k] {
                 (c.d[k], c.r[k]) = (d, bits);
+                if k >= c.stride1_hi {
+                    c.stride1_hi = (k + 1).min(STEPS - 1);
+                }
                 modified = true;
                 if best.is_some_and(|j| d + price * bits < j) {
                     best = Some(d + price * bits);
@@ -3530,7 +3938,7 @@ impl Granule {
                 if !exact {
                     for (pair_idx, (pair, ax)) in ix[start..end].chunks_exact_mut(2).zip(self.abs_x[start..end].chunks_exact(2)).enumerate() {
                         let (a, b) = (pair[0], pair[1]);
-                        if (a | b) == 0 {
+                        if (a | b) == 0 || (a > 2 && b > 2 && a != 15 && b != 15) {
                             continue;
                         }
                         let a0 = a.saturating_sub(1);
@@ -3610,7 +4018,7 @@ impl Granule {
                     let mut inv_n = if w.power != 1.0 && state.0 > 1e-20 { 1.0 / state.0 } else { 0.0 };
                     for (pair_idx, (pair, ax)) in ix[start..end].chunks_exact_mut(2).zip(self.abs_x[start..end].chunks_exact(2)).enumerate() {
                         let (a, b) = (pair[0], pair[1]);
-                        if (a | b) == 0 {
+                        if (a | b) == 0 || (a > 2 && b > 2 && a != 15 && b != 15) {
                             continue;
                         }
                         let a0 = a.saturating_sub(1);
@@ -3988,6 +4396,11 @@ impl PendingMeasureBatch {
             for (gi, g) in granules.iter_mut().enumerate() {
                 if need_root_copy[gi] {
                     g.root.copy_from_slice(&rt[gi * LINES..(gi + 1) * LINES]);
+                }
+                // as `measure` leaves them: quantizing takes the largest value of a band from here
+                for b in 0..g.layout.nbands {
+                    let a = math::sqrt32(g.peak_x[b]);
+                    g.peak_root[b] = a * math::sqrt32(a);
                 }
             }
             for &(gi, b, hi, off, ns) in &meta {

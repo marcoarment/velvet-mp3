@@ -157,7 +157,7 @@ Only 3 and 5 depend on frame order. Streaming uses the same path with a sliding 
 - The constants are at their optimum: no single one gains more than 0.05 points when moved.
 
 ## Parallelism
-- Threads split steps 1, 2 and 4 by frames: 238 times real time against 52 on 12 cores of two kinds.
+- Threads split steps 1, 2 and 4 by frames: 741 times real time against 193 on 12 cores of two kinds.
 - For many files at once use one thread for each.
 
 ## GPU
