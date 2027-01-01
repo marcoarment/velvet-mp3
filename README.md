@@ -82,7 +82,7 @@ A rejected push clears it. After `velvet_finish`, the last output and the header
 In Xcode, choose File → Add Package Dependencies and paste `https://github.com/marcoarment/velvet-mp3`. Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.1")     // the product is "VelvetMP3"
+.package(url: "https://github.com/marcoarment/velvet-mp3", from: "0.1.2")     // the product is "VelvetMP3"
 ```
 
 For macOS 12 and iOS 15 or later, and the simulator. The encoder comes compiled, so Rust is not needed.
@@ -256,7 +256,7 @@ LAME or Helix wins are mostly fast, dense attacks (castanets, hi-hats).
 
 ## Speed
 
-Throughput in multiples of real time on an idle Apple M5 Max. We timed the working tree,
+Throughput in multiples of real time on an idle Apple M5 Max. We timed the encoder in 0.1.2,
 Velvet 0.1.1 and LAME 4.1 beta 1 on the same ten-minute stereo file at 44.1 kHz.
 Each number is the median of [three runs](benchmarks/README.md#speed). LAME used one thread and `-q 2` for CBR.
 
