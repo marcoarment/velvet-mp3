@@ -1,13 +1,21 @@
 # Velvet MP3
 
-A fast, high-quality, public-domain MP3 encoder that outperforms or effectively matches all other known encoders in sound quality, especially at lower bitrates.
+A fast, high-quality, public-domain MP3 encoder that matches or outperforms all other known MP3 encoders in quality and speed, especially sound quality at lower bitrates.
 
 - __Try it:__ [Browser encoder](https://marcoarment.github.io/velvet-mp3/encoder/) · [Blind listening test](https://marcoarment.github.io/velvet-mp3-comparisons/)
-- Interactive quality graphs: [CBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) · [VBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music)
+- Interactive graphs: [CBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#cbr) · [VBR](https://marcoarment.github.io/velvet-mp3/VELVET-COMPARISON.html#music)
 
-Written in Rust for safety, with C and Swift interfaces for easy deployment and integration into any project or platform.
+Highlights:
 
-Velvet MP3 was entirely AI-coded, while Marco provided direction, hardware, libraries of music and podcasts for testing and training, listening tests, and ideas, some of which were good (and many that weren't).
+- Matches or beats [FLAME](https://github.com/marcoarment/flame) and LAME's highest-quality modes (including `V0` VBR) in both speed and quality
+- Written entirely in safe Rust, and doesn't require the Rust standard library
+- C interface and Swift package for easy integration into any project or platform
+- Zero dependencies
+- Public-domain license with no requirements or restrictions
+
+Velvet MP3 is entirely AI-coded using flagship models. Marco provides funding, direction, hardware, libraries of music and podcasts for testing and training, listening tests, and ideas, some of which are good (and many of which aren't).
+
+Please note: if you wish to contribute pull requests, everything in the above list is a firm requirement. But you can do whatever you want in your own fork — it's public-domain!
 
 ## Install
 
