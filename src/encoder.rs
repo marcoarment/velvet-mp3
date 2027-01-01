@@ -639,11 +639,21 @@ impl Shared {
     /// Everything about frame `f` that does not depend on its level.
     /// `sb`: precomputed subband samples `[channel][0..3]` for granules `2*f..=2*f+2`.
     /// `lowest`: first level that is worth a look.
-    fn analyze(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, lowest: usize) -> Analysis {
+    fn analyze(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, lowest: usize, abr_steady: bool, is_cbr: bool) -> Analysis {
         let (mut sets, blocks, keep, vbr_price) = self.analyze_prep(sb, psy, surge);
-        let hi_price = (!self.vbr).then(|| self.prices[(lowest + 14).min(LEVELS - 2)]);
+        // Levels that are measured step by step; the curves are coarser above. CBR stays close to `lowest`, and so does ABR
+        // once its price is known. Before that the price may be far up.
+        let hi_span = if abr_steady {
+            8
+        } else if is_cbr {
+            10
+        } else {
+            14
+        };
+        let hi_price = (!self.vbr).then(|| self.prices[(lowest + hi_span).min(LEVELS - 2)]);
+        let refine = if is_cbr { 0.75 } else { self.tables.shape.refine };
         for (set, _) in sets.iter_mut().zip(keep).filter(|(_, keep)| *keep) {
-            set.iter_mut().for_each(|g| g.measure(self.prices[lowest] * self.tables.shape.refine, vbr_price, hi_price));
+            set.iter_mut().for_each(|g| g.measure(self.prices[lowest] * refine, vbr_price, hi_price));
         }
         self.analyze_finish(sets, blocks, keep, vbr_price, lowest)
     }
@@ -1242,6 +1252,7 @@ impl Input {
 }
 
 /// Finds the price of a bit that gives an average bitrate.
+#[derive(Clone)]
 struct Average {
     /// Bits of main data per frame that are wanted, and the bits of a frame that are no main data.
     target: f32,
@@ -1391,6 +1402,8 @@ pub struct Encoder {
     /// Bits that the guesses miss per frame.
     bias: f32,
     lowest: usize,
+    /// True after ABR has converged on a non-silent chunk, enabling a tighter analysis window.
+    abr_steady: bool,
     /// The next frame, and what is known about it and those behind it. Frames and positions in the input count from
     /// frame `origin` of the stream, which moves on by `turn` frames now and then: a 32-bit `usize` holds the samples
     /// of a day only.
@@ -1477,6 +1490,7 @@ impl Encoder {
             _ => None,
         };
         let (chunk, look) = if s.live { (LIVE_CHUNK, LIVE_AHEAD) } else { (CHUNK, AHEAD) };
+        let abr_ok = average.as_ref().is_some_and(|a| a.target > 2.5 * a.least);
         Ok(Encoder {
             mode: s.mode,
             threads: s.threads.max(1),
@@ -1510,8 +1524,21 @@ impl Encoder {
                         0
                     }
                 }
+                Mode::Abr(kbps) if abr_ok => {
+                    let per_ch = kbps / channels as u32;
+                    if per_ch <= 32 {
+                        12
+                    } else if per_ch <= 64 {
+                        8
+                    } else if per_ch <= 96 {
+                        4
+                    } else {
+                        0
+                    }
+                }
                 _ => 0,
             },
+            abr_steady: false,
             first: 0,
             origin: 0,
             // a whole number of periods of the padding
@@ -2050,12 +2077,14 @@ impl Encoder {
                         })
                     })
                     .collect();
+                let abr_steady = self.abr_steady;
+                let is_cbr = matches!(self.mode, Mode::Cbr(_));
                 self.ahead.extend(parallel(psy.len(), self.threads, |i| {
                     let sb0 = &subbands[0][2 * i..2 * i + 3];
                     if channels == 2 {
-                        shared.analyze(&[sb0, &subbands[1][2 * i..2 * i + 3]], &psy[i], &surges[i], lowest)
+                        shared.analyze(&[sb0, &subbands[1][2 * i..2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
                     } else {
-                        shared.analyze(&[sb0], &psy[i], &surges[i], lowest)
+                        shared.analyze(&[sb0], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
                     }
                 }));
             }
@@ -2238,18 +2267,40 @@ impl Encoder {
                 let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
                 return parallel(chunk, threads, |i| {
                     let short = ahead[i].blocks.iter().filter(|&&b| b == Block::Short).count();
-                    let (mut p, mut step) = (price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32), 1.1);
+                    let base_p = price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32);
+                    let (mut p, mut step) = (base_p, 1.1);
+                    let mut first = true;
                     loop {
+                        if !first && p < DEAR {
+                            let draft = shared.level(&ahead[i], p, false);
+                            if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
+                                p = if p < 1e6 * base_p { p * step } else { DEAR };
+                                step *= 1.05;
+                                continue;
+                            }
+                        }
+                        first = false;
                         let l = shared.level(&ahead[i], p, true);
                         if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
                             return l;
                         }
-                        p = if p < 1e6 * price { p * step } else { DEAR };
+                        p = if p < 1e6 * base_p { p * step } else { DEAR };
                         step *= 1.05;
                     }
                 });
             }
         }
+        // Frames were analysed from `lowest` on, which the chunks before chose. Where the price may come near it,
+        // as after a change to sound that is easier to code, they are analysed from the start: cut short, they got
+        // fewer bits and less quality than the price asks for. Sums that stop at `lowest` send the price down,
+        // so that this errs on the safe side.
+        let before = {
+            let a = self.average.as_ref().unwrap();
+            let p = a.price(&self.ahead[..known], &self.shared.prices, 0);
+            let level = self.shared.prices.partition_point(|&q| q < p);
+            self.relax(known, level.saturating_sub(2));
+            self.average.clone().unwrap()
+        };
         let (shared, ahead, threads) = (&self.shared, &self.ahead, self.threads);
         let code = |price: f32, full: bool| {
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -2316,6 +2367,8 @@ impl Encoder {
         a.learn(&ahead[..chunk]);
         // real bits, counted like the expected ones
         let weights: Vec<f32> = ahead[..chunk].iter().map(|f| a.weight(f)).collect();
+        let active_weight: f32 = weights.iter().sum();
+        let steady_audio = active_weight >= 0.5 * chunk as f32;
         let real = |levels: &[Level]| {
             let data = levels.iter().zip(&weights).map(|(l, w)| w * (l.point.bytes as f32 * 8.0)).sum::<f32>();
             data + stuffing(&mut levels.iter().map(|l| l.point.bytes))
@@ -2323,15 +2376,16 @@ impl Encoder {
         // The price follows from the ratio of real to expected bits, which depends on the price: find where they agree.
         // On steady-state chunks try coding in full right away; on chunk 0 or if off by >6%, calibrate quickly
         // on a 1/4 strided draft subset before coding all frames once in full.
-        let mut p = a.price(&ahead[chunk..known], &shared.prices, self.lowest).p_log2();
+        let mut p = a.price(&ahead[chunk..known], &shared.prices, 0).p_log2();
         let (mut low, mut high) = (None, None);
         if a.seen > chunk as f32 {
             let p_val = p.p_exp2();
             let levels = code(p_val, true);
             a.fit(real(&levels), a.expect(&ahead[..chunk], p_val, &shared.prices, 1));
-            let off = a.price(&ahead[chunk..known], &shared.prices, self.lowest).p_log2() - p;
+            let off = a.price(&ahead[chunk..known], &shared.prices, 0).p_log2() - p;
             if off.abs() < 0.08 {
-                return levels;
+                let wide = steady_audio && a.target > 2.5 * a.least;
+                return self.settle(levels, p_val, wide, before, chunk, known);
             }
             *(if off > 0.0 { &mut low } else { &mut high }) = Some((p, off));
             p += off;
@@ -2360,7 +2414,7 @@ impl Encoder {
             let data = sample.iter().enumerate().map(|(k, &n)| weights[k * step] * (n as f32 * 8.0)).sum::<f32>();
             let sample_bits = data + stuffing(&mut sample.iter().copied());
             a.fit(sample_bits, a.expect(&ahead[..chunk], p_val, &shared.prices, step));
-            let off = a.price(&ahead[chunk..known], &shared.prices, self.lowest).p_log2() - p;
+            let off = a.price(&ahead[chunk..known], &shared.prices, 0).p_log2() - p;
             if exact && off.abs() < 0.04 {
                 break;
             }
@@ -2380,7 +2434,54 @@ impl Encoder {
         let p_val = p.p_exp2();
         let levels = code(p_val, true);
         a.fit(real(&levels), a.expect(&ahead[..chunk], p_val, &shared.prices, 1));
+        let wide = steady_audio && a.target > 2.5 * a.least;
+        self.settle(levels, p_val, wide, before, chunk, known)
+    }
+
+    /// Ends a chunk of ABR at its price: chooses the first level that the analysis of the next frames looks at.
+    /// If the price ended below what frames of this chunk were analysed for, they are analysed in full and the
+    /// chunk is done again, from the sums of `before`.
+    fn settle(&mut self, levels: Vec<Level>, price: f32, steady: bool, before: Average, chunk: usize, known: usize) -> Vec<Level> {
+        let level = self.shared.prices.partition_point(|&q| q < price);
+        if self.ahead[..chunk].iter().any(|a| a.lowest > level) {
+            self.relax(known, 0);
+            self.average = Some(before);
+            return self.variable(chunk, known);
+        }
+        if steady && level >= 5 && price < 1e4 {
+            self.lowest = level - 5;
+            self.abr_steady = true;
+        } else {
+            self.lowest = 0;
+            self.abr_steady = false;
+        }
         levels
+    }
+
+    /// Analyses the next `known` frames from the first level on, where they start above `level`.
+    fn relax(&mut self, known: usize, level: usize) {
+        let few: Vec<usize> = (0..known).filter(|&i| self.ahead[i].lowest > level).collect();
+        if few.is_empty() {
+            return;
+        }
+        let placeholder = || Analysis { sets: Vec::new(), blocks: [Block::Long; 2], guess: [Guess::default(); LEVELS], lowest: 0 };
+        let taken: Vec<Analysis> = few.iter().map(|&i| core::mem::replace(&mut self.ahead[i], placeholder())).collect();
+        let (shared, threads) = (&self.shared, self.threads);
+        #[cfg(feature = "std")]
+        let new = if threads <= 1 || few.len() <= 1 {
+            taken.into_iter().map(|a| shared.reanalyze_lowest0(a)).collect::<Vec<_>>()
+        } else {
+            let items: Vec<_> = taken.into_iter().map(std::sync::Mutex::new).collect();
+            parallel(items.len(), threads, |k| shared.reanalyze_lowest0(core::mem::replace(&mut *items[k].lock().unwrap(), placeholder())))
+        };
+        #[cfg(not(feature = "std"))]
+        let new: Vec<Analysis> = {
+            let _ = threads;
+            taken.into_iter().map(|a| shared.reanalyze_lowest0(a)).collect()
+        };
+        for (&i, a) in few.iter().zip(new) {
+            self.ahead[i] = a;
+        }
     }
 
     /// Levels of the chunk at a constant bitrate.

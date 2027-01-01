@@ -30,23 +30,23 @@ fn signal(samples: usize, channels: usize) -> Vec<Vec<f32>> {
 fn output_is_the_same_everywhere() {
     #[cfg(all(feature = "apple", target_vendor = "apple"))]
     let cases = [
-        (44100, 2, Mode::Cbr(128), 0xe2ecce5ab3595950),
-        (44100, 2, Mode::Cbr(48), 0xdba9204a0d4553f2),
-        (48000, 1, Mode::Cbr(64), 0x59f12870cef7850e),
-        (96000, 2, Mode::Cbr(320), 0x5fccc2e26e6f4df1),
-        (32000, 2, Mode::Abr(100), 0x872541467d25ed06),
-        (44100, 2, Mode::Vbr(0.0), 0xe59bf3a6d80d3fdd),
-        (48000, 1, Mode::Vbr(5.0), 0xebddc8fe8b774eda),
+        (44100, 2, Mode::Cbr(128), 0xad3748a0dfc3f119),
+        (44100, 2, Mode::Cbr(48), 0x5aecc7005aec342d),
+        (48000, 1, Mode::Cbr(64), 0x9c4cd54dccbbb876),
+        (96000, 2, Mode::Cbr(320), 0xe3a21e844c1c8a3e),
+        (32000, 2, Mode::Abr(100), 0x191771fe4f066dca),
+        (44100, 2, Mode::Vbr(0.0), 0xa75822f696f6553f),
+        (48000, 1, Mode::Vbr(5.0), 0x53f7c86714528b11),
     ];
     #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
     let cases = [
-        (44100, 2, Mode::Cbr(128), 0x15eaca79d7c04f74),
-        (44100, 2, Mode::Cbr(48), 0x0a8f8ce2d7511aea),
-        (48000, 1, Mode::Cbr(64), 0x30cf99de40b4e691),
-        (96000, 2, Mode::Cbr(320), 0xccbb36fe34b61577),
-        (32000, 2, Mode::Abr(100), 0xf1c6410d7683c18c),
-        (44100, 2, Mode::Vbr(0.0), 0xc2b0bd69d482363a),
-        (48000, 1, Mode::Vbr(5.0), 0xe1156a68fd82db32),
+        (44100, 2, Mode::Cbr(128), 0x68eef4b14a185108),
+        (44100, 2, Mode::Cbr(48), 0x057213db82690864),
+        (48000, 1, Mode::Cbr(64), 0x0d3c78ab68894fae),
+        (96000, 2, Mode::Cbr(320), 0xee471acbec919e67),
+        (32000, 2, Mode::Abr(100), 0x53fecaa0fe661586),
+        (44100, 2, Mode::Vbr(0.0), 0x78d44af7e9fc4f77),
+        (48000, 1, Mode::Vbr(5.0), 0x72bc3fed9cbe7795),
     ];
     let mut wrong = 0;
     for (rate, channels, mode, sum) in cases {
