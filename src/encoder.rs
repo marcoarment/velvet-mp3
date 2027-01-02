@@ -16,8 +16,26 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const RATES: [u32; 3] = [44100, 48000, 32000];
+// Groups of three in bitstream index order, also used by the band tables.
+pub(crate) const RATES: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000];
+const LSF_KBPS: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 const KBPS: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+fn bitrates(hz: u32) -> &'static [u32; 14] {
+    if hz < 32000 { &LSF_KBPS } else { &KBPS }
+}
+
+pub(crate) fn frame_factor(hz: u32) -> u32 {
+    if hz < 32000 { 72_000 } else { 144_000 }
+}
+
+fn side_bytes(hz: u32, channels: usize) -> usize {
+    match (hz < 32000, channels) {
+        (true, 1) => 9,
+        (true, _) | (false, 1) => 17,
+        _ => 32,
+    }
+}
+
 /// Samples of silence put before the input, so that the first granule has a past.
 const LEAD: usize = 576;
 /// First sample of the input in the output of a decoder that removes nothing.
@@ -42,9 +60,9 @@ const ROUNDS_ABR: usize = 6;
 /// What decides about the bitrate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
-    /// Constant bitrate in kbps: one of the 14 of MPEG-1, 32 to 320.
+    /// Constant bitrate in kbps: one of 14 indexed rates for the selected MPEG version.
     Cbr(u32),
-    /// Average bitrate in kbps, 32 to 320; quality stays as even as that allows.
+    /// Average bitrate in kbps, 32 to 320 for MPEG-1 or 8 to 160 for MPEG-2/2.5; quality stays as even as that allows.
     Abr(u32),
     /// Constant quality: 0 is the best, below 10 the smallest. The bitrates are close to those of LAME's -V.
     Vbr(f32),
@@ -59,8 +77,8 @@ pub struct Settings {
     pub threads: usize,
     /// Delay the output by about one second instead of six, at a small loss in quality.
     pub live: bool,
-    /// Sample rate of the output: 32000, 44100 or 48000. None keeps that of the input where possible;
-    /// only VBR of low quality goes down to 32000.
+    /// Output in Hz. Use 16000, 22050 or 24000 for MPEG-2, 8000, 11025 or 12000 for MPEG-2.5.
+    /// None retains MPEG-1 defaults unless the requested bitrate requires a lower rate.
     pub output_rate: Option<u32>,
 }
 
@@ -79,7 +97,7 @@ impl Default for Settings {
 pub enum Error {
     /// Not one or two channels, or channels of different lengths.
     Channels,
-    /// The input is not at one of `INPUT_RATES`, or the output not at 32000, 44100 or 48000 Hz.
+    /// The input is not at one of `INPUT_RATES`, or an unsupported output rate.
     SampleRate,
     /// Not a bitrate that the mode allows.
     Bitrate,
@@ -93,8 +111,8 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.write_str(match self {
             Error::Channels => "one or two channels of the same length are needed",
-            Error::SampleRate => "the input must be at 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 176400 or 192000 Hz, the output at 32000, 44100 or 48000 Hz",
-            Error::Bitrate => "the bitrate must be one of MPEG-1 Layer III: 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320 kbps",
+            Error::SampleRate => "the input must be at 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 176400 or 192000 Hz, the output at a supported rate from 8000 to 48000 Hz",
+            Error::Bitrate => "unsupported bitrate for the output rate: MPEG-1 uses 32–320 kbps, MPEG-2/2.5 use 8–160 kbps",
             Error::Quality => "the VBR quality must be at least 0 and below 10",
             Error::Finished => "the stream is finished and takes no more input",
         })
@@ -110,7 +128,7 @@ pub struct Stats {
     pub frames: usize,
     /// Average bitrate.
     pub kbps: f64,
-    /// Granules (half frames) with short blocks.
+    /// Granules (576 samples each) with short blocks.
     pub short_granules: usize,
     /// Frames in mid/side stereo.
     pub ms_frames: usize,
@@ -151,6 +169,12 @@ fn at_quality(table: &[f32; 10], quality: f32) -> f32 {
 const VBR_KBPS: [f32; 10] = [238.0, 206.0, 177.0, 161.0, 143.0, 123.0, 107.0, 94.0, 81.0, 65.0];
 /// Prices of a bit that give the same.
 const VBR_PRICES: [f32; 10] = [0.001970, 0.003487, 0.006012, 0.008578, 0.012555, 0.019498, 0.029186, 0.040488, 0.066715, 0.131392];
+/// The same for MPEG-2 and MPEG-2.5, as bitrates at 44.1 kHz with as many bits per line. LAME's files hardly shrink
+/// from -V 7 on at these rates.
+const VBR_KBPS_2: [f32; 10] = [272.0, 246.0, 216.0, 200.0, 177.0, 151.0, 133.0, 119.0, 113.0, 97.0];
+const VBR_PRICES_2: [f32; 10] = [0.0020, 0.0035, 0.0060, 0.0086, 0.0126, 0.0195, 0.0290, 0.0370, 0.0430, 0.0630];
+const VBR_KBPS_25: [f32; 10] = [300.0, 275.0, 247.0, 231.0, 209.0, 184.0, 166.0, 152.0, 147.0, 142.0];
+const VBR_PRICES_25: [f32; 10] = [0.0058, 0.0100, 0.0170, 0.0235, 0.0340, 0.0510, 0.0680, 0.0810, 0.0870, 0.0950];
 
 // At 44.1 and 48 kHz the last long band starts near 16 kHz. The threshold
 // in quiet there is already 66 dB SPL, so it can drown out the masking model.
@@ -241,6 +265,21 @@ struct Shared {
     short_to_long: [usize; 13],
     prices: [f32; LEVELS],
     vbr: bool,
+}
+
+/// ISO 13818-3, non-intensity table 0, implicit preflag zero. The
+/// quantizer's two width limits cover the first and last two partitions
+/// respectively. Encode each partition with just the bits it needs.
+fn lsf_partitions(c: &Choice, block: Block) -> [(&[u8], u32); 4] {
+    debug_assert!(!c.preflag);
+    let ends = if block == Block::Short { [9, 18, 27, 36] } else { [6, 11, 16, 21] };
+    let mut start = 0;
+    ends.map(|end| {
+        let values = &c.sf[start..end];
+        start = end;
+        let used = values.iter().fold(0u8, |bits, &v| bits | v);
+        (values, u8::BITS - used.leading_zeros())
+    })
 }
 
 impl Shared {
@@ -474,21 +513,23 @@ impl Shared {
 
     /// Prepare MDCT + Granules for one frame without running `measure` / `estimate` yet.
     #[cfg_attr(all(feature = "apple", target_vendor = "apple"), allow(dead_code))]
-    fn analyze_prep(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge) -> (Vec<Vec<Granule>>, [Block; 2], [bool; 2], Option<f32>) {
+    fn analyze_prep(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, first: usize) -> (Vec<Vec<Granule>>, [Block; 2], [bool; 2], Option<f32>) {
         let channels = self.channels;
+        // MPEG-1 selects stereo and quantization jointly for two granules.
+        // In LSF each half of the analysis pair has its own frame header.
+        let granules = if self.rate >= 3 { first..first + 1 } else { 0..2 };
+        let n_gr = granules.len();
         let blocks = psy.blocks;
         let mut sets: Vec<Vec<Granule>> = vec![Vec::new(); channels];
         let mut keep = [true; 2];
         if channels == 2 && self.tables.shape.decide <= 0.0 {
-            let mut lr_lines = [[[0f32; LINES]; 2]; 2];
-            let mut ms_lines = [[[0f32; LINES]; 2]; 2];
-            let mut matters = [[1f32; 39]; 2];
-            let mut need_lr = 0.0f32;
-            let mut need_ms = 0.0f32;
             const H: f32 = core::f32::consts::FRAC_1_SQRT_2;
-            for (gr, &block) in blocks.iter().enumerate() {
+            if self.rate >= 3 {
+                // Single-granule LSF fast path: half the stack buffer and exact `Vec<Granule>` capacity.
+                let gr = first;
+                let block = blocks[gr];
                 let shape = &self.tables.shape;
-                let matter = &mut matters[gr];
+                let mut matter = [1f32; 39];
                 if block == Block::Short {
                     let exp = shape.surge + shape.surge_short;
                     for b in 0..13 {
@@ -502,9 +543,11 @@ impl Shared {
                         matter[b] = fast_exp2(shape.surge * fast_log2(surge[gr][b]));
                     }
                 }
+                let mut lr_lines = [[0f32; LINES]; 2];
+                let mut ms_lines = [[0f32; LINES]; 2];
                 let cut = self.tables.shape.lowpass * 2.0 / self.hz;
                 let max_lines = if block == Block::Short { ((cut * 192.0) as usize * 3).min(LINES) } else { ((cut * 576.0) as usize).min(LINES) };
-                for (s, y) in sb.iter().zip(&mut lr_lines[gr]) {
+                for (s, y) in sb.iter().zip(&mut lr_lines) {
                     self.bank.mdct_cut(&s[gr], &s[gr + 1], block, max_lines, y);
                     if block == Block::Short {
                         y[max_lines..].fill(0.0);
@@ -513,35 +556,92 @@ impl Shared {
                         y[max_lines..].fill(0.0);
                     }
                 }
-                let [l, r] = &lr_lines[gr];
-                let [m, s] = &mut ms_lines[gr];
+                let [l, r] = &lr_lines;
+                let [m, s] = &mut ms_lines;
                 for i in 0..LINES {
                     m[i] = (l[i] + r[i]) * H;
                     s[i] = (l[i] - r[i]) * H;
                 }
-                need_lr += self.fast_need(&lr_lines[gr][0], psy, gr, 0, block) + self.fast_need(&lr_lines[gr][1], psy, gr, 1, block);
-                need_ms += self.fast_need(&ms_lines[gr][0], psy, gr, 2, block) + self.fast_need(&ms_lines[gr][1], psy, gr, 3, block);
-            }
-            if need_lr <= need_ms {
-                keep = [true, false];
-                sets[0].reserve(4);
-                for (gr, &block) in blocks.iter().enumerate() {
-                    sets[0].push(self.granule(&lr_lines[gr][0], psy, &matters[gr], gr, 0, block));
-                    sets[0].push(self.granule(&lr_lines[gr][1], psy, &matters[gr], gr, 1, block));
+                let need_lr = self.fast_need(&lr_lines[0], psy, gr, 0, block) + self.fast_need(&lr_lines[1], psy, gr, 1, block);
+                let need_ms = self.fast_need(&ms_lines[0], psy, gr, 2, block) + self.fast_need(&ms_lines[1], psy, gr, 3, block);
+                if need_lr <= need_ms {
+                    keep = [true, false];
+                    sets[0].reserve_exact(2);
+                    sets[0].push(self.granule(&lr_lines[0], psy, &matter, gr, 0, block));
+                    sets[0].push(self.granule(&lr_lines[1], psy, &matter, gr, 1, block));
+                } else {
+                    keep = [false, true];
+                    sets[1].reserve_exact(2);
+                    sets[1].push(self.granule(&ms_lines[0], psy, &matter, gr, 2, block));
+                    sets[1].push(self.granule(&ms_lines[1], psy, &matter, gr, 3, block));
                 }
             } else {
-                keep = [false, true];
-                sets[1].reserve(4);
-                for (gr, &block) in blocks.iter().enumerate() {
-                    sets[1].push(self.granule(&ms_lines[gr][0], psy, &matters[gr], gr, 2, block));
-                    sets[1].push(self.granule(&ms_lines[gr][1], psy, &matters[gr], gr, 3, block));
+                let mut lr_lines = [[[0f32; LINES]; 2]; 2];
+                let mut ms_lines = [[[0f32; LINES]; 2]; 2];
+                let mut matters = [[1f32; 39]; 2];
+                let mut need_lr = 0.0f32;
+                let mut need_ms = 0.0f32;
+                for gr in granules.clone() {
+                    let block = blocks[gr];
+                    let shape = &self.tables.shape;
+                    let matter = &mut matters[gr];
+                    if block == Block::Short {
+                        let exp = shape.surge + shape.surge_short;
+                        for b in 0..13 {
+                            let v = fast_exp2(exp * fast_log2(surge[gr][self.short_to_long[b]]));
+                            matter[3 * b] = v;
+                            matter[3 * b + 1] = v;
+                            matter[3 * b + 2] = v;
+                        }
+                    } else {
+                        for b in 0..22 {
+                            matter[b] = fast_exp2(shape.surge * fast_log2(surge[gr][b]));
+                        }
+                    }
+                    let cut = self.tables.shape.lowpass * 2.0 / self.hz;
+                    let max_lines = if block == Block::Short { ((cut * 192.0) as usize * 3).min(LINES) } else { ((cut * 576.0) as usize).min(LINES) };
+                    for (s, y) in sb.iter().zip(&mut lr_lines[gr]) {
+                        self.bank.mdct_cut(&s[gr], &s[gr + 1], block, max_lines, y);
+                        if block == Block::Short {
+                            y[max_lines..].fill(0.0);
+                            *y = reorder(y, &SFB_SHORT[self.rate]);
+                        } else {
+                            y[max_lines..].fill(0.0);
+                        }
+                    }
+                    let [l, r] = &lr_lines[gr];
+                    let [m, s] = &mut ms_lines[gr];
+                    for i in 0..LINES {
+                        m[i] = (l[i] + r[i]) * H;
+                        s[i] = (l[i] - r[i]) * H;
+                    }
+                    need_lr += self.fast_need(&lr_lines[gr][0], psy, gr, 0, block) + self.fast_need(&lr_lines[gr][1], psy, gr, 1, block);
+                    need_ms += self.fast_need(&ms_lines[gr][0], psy, gr, 2, block) + self.fast_need(&ms_lines[gr][1], psy, gr, 3, block);
+                }
+                if need_lr <= need_ms {
+                    keep = [true, false];
+                    sets[0].reserve_exact(4);
+                    for gr in granules.clone() {
+                        let block = blocks[gr];
+                        sets[0].push(self.granule(&lr_lines[gr][0], psy, &matters[gr], gr, 0, block));
+                        sets[0].push(self.granule(&lr_lines[gr][1], psy, &matters[gr], gr, 1, block));
+                    }
+                } else {
+                    keep = [false, true];
+                    sets[1].reserve_exact(4);
+                    for gr in granules.clone() {
+                        let block = blocks[gr];
+                        sets[1].push(self.granule(&ms_lines[gr][0], psy, &matters[gr], gr, 2, block));
+                        sets[1].push(self.granule(&ms_lines[gr][1], psy, &matters[gr], gr, 3, block));
+                    }
                 }
             }
         } else {
             for set in &mut sets {
-                set.reserve(2 * channels);
+                set.reserve_exact(n_gr * channels);
             }
-            for (gr, &block) in blocks.iter().enumerate() {
+            for gr in granules.clone() {
+                let block = blocks[gr];
                 let shape = &self.tables.shape;
                 let mut matter = [1f32; 39];
                 if block == Block::Short {
@@ -587,6 +687,9 @@ impl Shared {
                 keep = [need[0] <= need[1] * margin, need[1] <= need[0] * margin];
             }
         }
+        // Duplicating the block keeps the short-block price proportional
+        // to its share of the frame. Only one granule is written for LSF.
+        let blocks = if self.rate >= 3 { [blocks[first]; 2] } else { blocks };
         let short_count = blocks.iter().filter(|&&b| b == Block::Short).count();
         let vbr_price = self.vbr.then(|| self.prices[0] * self.tables.shape.vbr_short.p_pow(0.5 * short_count as f32));
         (sets, blocks, keep, vbr_price)
@@ -661,19 +764,12 @@ impl Shared {
     /// Everything about frame `f` that does not depend on its level.
     /// `sb`: precomputed subband samples `[channel][0..3]` for granules `2*f..=2*f+2`.
     /// `lowest`: first level that is worth a look.
-    fn analyze(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, lowest: usize, abr_steady: bool, is_cbr: bool) -> Analysis {
-        let (mut sets, blocks, keep, vbr_price) = self.analyze_prep(sb, psy, surge);
+    fn analyze(&self, sb: &[&[Subbands]], psy: &Frame, surge: &Surge, first: usize, lowest: usize, search: (usize, f32)) -> Analysis {
+        let (mut sets, blocks, keep, vbr_price) = self.analyze_prep(sb, psy, surge, first);
         // Levels that are measured step by step; the curves are coarser above. CBR stays close to `lowest`, and so does ABR
         // once its price is known. Before that the price may be far up.
-        let hi_span = if abr_steady {
-            8
-        } else if is_cbr {
-            10
-        } else {
-            14
-        };
-        let hi_price = (!self.vbr).then(|| self.prices[(lowest + hi_span).min(LEVELS - 2)]);
-        let refine = if is_cbr { 0.75 } else { self.tables.shape.refine };
+        let (span, refine) = search;
+        let hi_price = (!self.vbr).then(|| self.prices[(lowest + span).min(LEVELS - 2)]);
         for (set, _) in sets.iter_mut().zip(keep).filter(|(_, keep)| *keep) {
             set.iter_mut().for_each(|g| g.measure(self.prices[lowest] * refine, vbr_price, hi_price));
         }
@@ -684,26 +780,43 @@ impl Shared {
     fn level(&self, a: &Analysis, price: f32, full: bool) -> Level {
         // the nearest level knows the stereo mode
         let level = self.prices.partition_point(|&p| p < price * 0.92).min(LEVELS - 1).max(a.lowest);
-        let code = |ms: bool| {
-            let ms = if a.sets[ms as usize].is_empty() { !ms } else { ms };
-            let grs = &a.sets[ms as usize];
-            let mut choice = vec![Choice::default(); grs.len()];
-            for (g, c) in grs.iter().zip(&mut choice) {
-                if price >= DEAR {
-                    g.nothing_into(c);
-                } else {
-                    g.fit_into(price, full, c);
+        let g = self.guess_at(a, level);
+        let l = self.code_mode(a, level, price, g.ms, full);
+        if !full || !g.close || price >= DEAR {
+            return l;
+        }
+        let other = self.code_mode(a, level, price, !g.ms, true);
+        let cost = |l: &Level| l.point.distortion + price * 8.0 * l.point.bytes as f32;
+        if cost(&other) < cost(&l) { other } else { l }
+    }
+
+    fn code_mode(&self, a: &Analysis, level: usize, price: f32, ms: bool, full: bool) -> Level {
+        let ms = if a.sets[ms as usize].is_empty() { !ms } else { ms };
+        let grs = &a.sets[ms as usize];
+        let mut choice = vec![Choice::default(); grs.len()];
+        for (g, c) in grs.iter().zip(&mut choice) {
+            if price >= DEAR {
+                g.nothing_into(c);
+            } else {
+                g.fit_into(price, full, c);
+                if g.layout.lsf {
+                    let bits: usize = lsf_partitions(c, g.layout.block).iter().map(|(v, w)| v.len() * *w as usize).sum();
+                    debug_assert!(bits <= g.scalefactor_bits(c));
+                    c.bits = c.coding.bits + bits;
                 }
             }
-            let bits: usize = choice.iter().map(|c| c.bits).sum();
-            let distortion = choice.iter().map(|c| c.distortion).sum();
-            Level { ms, point: Point { level, bytes: bits.div_ceil(8), distortion }, choice }
-        };
-        let g = if self.vbr && level > 0 && a.guess[level].distortion == f32::MAX {
+        }
+        let bits: usize = choice.iter().map(|c| c.bits).sum();
+        let distortion = choice.iter().map(|c| c.distortion).sum();
+        Level { ms, point: Point { level, bytes: bits.div_ceil(8), distortion }, choice }
+    }
+
+    fn guess_at(&self, a: &Analysis, level: usize) -> Guess {
+        if self.vbr && level > 0 && a.guess[level].distortion == f32::MAX {
             if self.channels == 1 || a.sets[0].is_empty() || a.sets[1].is_empty() {
                 Guess { ms: self.channels == 2 && !a.sets[1].is_empty(), distortion: 0.0, bits: 0.0, close: false }
             } else {
-                // Rare VBR overflow (> 320 kbps): compute exact guess at `level` on the fly.
+                // Rare VBR overflow (> max bitrate): compute exact guess at `level` on the fly.
                 let p = self.prices[level];
                 let mut out = Guess { distortion: f32::MAX, ..Default::default() };
                 for (mode, set) in a.sets.iter().enumerate() {
@@ -732,20 +845,79 @@ impl Shared {
             }
         } else {
             a.guess[level]
-        };
-        let l = code(g.ms);
-        if !full || !g.close || price >= DEAR {
-            return l;
         }
-        let other = code(!g.ms);
+    }
+
+    /// Like `level(a, price, true)`, but first checks the exact draft (`full = false`) byte budget `limit_bytes`
+    /// and early-exits per channel if exceeded, resuming directly into full polish/trim without repeating search/quantization.
+    fn level_if_under(&self, a: &Analysis, price: f32, limit_bytes: usize) -> Option<Level> {
+        let level = self.prices.partition_point(|&p| p < price * 0.92).min(LEVELS - 1).max(a.lowest);
+        let g = self.guess_at(a, level);
+        let ms = if a.sets[g.ms as usize].is_empty() { !g.ms } else { g.ms };
+        let grs = &a.sets[ms as usize];
+        let mut choice = vec![Choice::default(); grs.len()];
+        let mut drafts = Vec::with_capacity(grs.len());
+        let mut draft_bits = 0usize;
+        let limit_bits = limit_bytes * 8;
+        for (gr, c) in grs.iter().zip(&mut choice) {
+            let rem_bits = limit_bits.saturating_sub(draft_bits);
+            match gr.prepare_draft_into(price, c, rem_bits, |ch| {
+                if gr.layout.lsf {
+                    lsf_partitions(ch, gr.layout.block).iter().map(|(v, w)| v.len() * *w as usize).sum()
+                } else {
+                    gr.scalefactor_bits(ch)
+                }
+            }) {
+                Ok((st, actual_bits)) => {
+                    draft_bits += actual_bits;
+                    drafts.push(Some(st));
+                }
+                Err(true) => return None,
+                Err(false) => {
+                    gr.fit_into(price, false, c);
+                    if !c.distortion.is_finite() {
+                        return None;
+                    }
+                    if gr.layout.lsf {
+                        let bits: usize = lsf_partitions(c, gr.layout.block).iter().map(|(v, w)| v.len() * *w as usize).sum();
+                        debug_assert!(bits <= gr.scalefactor_bits(c));
+                        c.bits = c.coding.bits + bits;
+                    }
+                    draft_bits += c.bits;
+                    if draft_bits > limit_bits {
+                        return None;
+                    }
+                    drafts.push(None);
+                }
+            }
+        }
+        for ((gr, c), st) in grs.iter().zip(&mut choice).zip(drafts) {
+            if let Some(st) = st {
+                gr.finish_full_from_draft(price, c, st);
+            } else {
+                gr.fit_into(price, true, c);
+            }
+            if gr.layout.lsf {
+                let bits: usize = lsf_partitions(c, gr.layout.block).iter().map(|(v, w)| v.len() * *w as usize).sum();
+                debug_assert!(bits <= gr.scalefactor_bits(c));
+                c.bits = c.coding.bits + bits;
+            }
+        }
+        let bits: usize = choice.iter().map(|c| c.bits).sum();
+        let distortion = choice.iter().map(|c| c.distortion).sum();
+        let l = Level { ms, point: Point { level, bytes: bits.div_ceil(8), distortion }, choice };
+        if !g.close || price >= DEAR {
+            return Some(l);
+        }
+        let other = self.code_mode(a, level, price, !g.ms, true);
         let cost = |l: &Level| l.point.distortion + price * 8.0 * l.point.bytes as f32;
-        if cost(&other) < cost(&l) { other } else { l }
+        Some(if cost(&other) < cost(&l) { other } else { l })
     }
 
     /// Encode a batch of `(analysis, price)` frames, batching Apple Metal GPU polish across all granules in one dispatch.
     #[cfg(all(feature = "apple", target_vendor = "apple"))]
     fn levels_batch(&self, frames: &[(&Analysis, f32)], full: bool, threads: usize) -> Vec<Level> {
-        if !full || frames.is_empty() {
+        if !full || frames.is_empty() || self.rate >= 3 {
             return parallel(frames.len(), threads, |k| self.level(frames[k].0, frames[k].1, full));
         }
         let mut meta: Vec<(usize, bool, bool, f32)> = Vec::with_capacity(frames.len());
@@ -892,12 +1064,20 @@ impl Shared {
     fn write(&self, a: &Analysis, l: &Level, w: &mut BitWriter) {
         for (i, (c, g)) in l.choice.iter().zip(&a.sets[l.ms as usize]).enumerate() {
             let start = w.len();
-            let [x, y] = SLEN[c.compress as usize].map(|x| x as u32);
-            let (split, n) = if a.blocks[i / self.channels] == Block::Short { (18, 36) } else { (11, 21) };
-            for (i, &s) in c.sf[..n].iter().enumerate() {
-                w.put(s as u32, if i < split { x } else { y });
+            if g.layout.lsf {
+                for (values, width) in lsf_partitions(c, g.layout.block) {
+                    for &v in values {
+                        w.put(v as u32, width);
+                    }
+                }
+            } else {
+                let [x, y] = SLEN[c.compress as usize].map(|x| x as u32);
+                let (split, n) = if a.blocks[i / self.channels] == Block::Short { (18, 36) } else { (11, 21) };
+                for (i, &s) in c.sf[..n].iter().enumerate() {
+                    w.put(s as u32, if i < split { x } else { y });
+                }
             }
-            huffman::write(w, &g.neg, &c.ix, &c.coding, g.layout.long_edges);
+            huffman::write(w, &g.neg, &c.ix, &c.coding, g.layout.regions);
             assert_eq!(w.len() - start, c.bits, "bit count");
         }
         w.align();
@@ -905,17 +1085,29 @@ impl Shared {
 
     fn side_info(&self, blocks: [Block; 2], l: &Level, begin: usize, w: &mut BitWriter) {
         let channels = self.channels;
-        w.put(begin as u32, 9);
-        w.put(0, if channels == 1 { 5 } else { 3 });
-        // No scalefactors are shared between granules (scfsi). FFmpeg, and so Chrome, may lack the first granule
-        // after a seek, and would decode the second with stale scalefactors: loud bursts.
-        w.put(0, 4 * channels as u32);
+        let lsf = self.rate >= 3;
+        if lsf {
+            w.put(begin as u32, 8);
+            w.put(0, channels as u32);
+        } else {
+            w.put(begin as u32, 9);
+            w.put(0, if channels == 1 { 5 } else { 3 });
+            // No scalefactors are shared between granules (scfsi). FFmpeg, and so Chrome, may lack the first granule
+            // after a seek, and would decode the second with stale scalefactors: loud bursts.
+            w.put(0, 4 * channels as u32);
+        }
         for (block, choice) in blocks.into_iter().zip(l.choice.chunks_exact(channels)) {
             for c in choice {
                 w.put(c.bits as u32, 12);
                 w.put(c.coding.big_values as u32, 9);
                 w.put(c.gain as u32, 8);
-                w.put(c.compress as u32, 4);
+                if lsf {
+                    let [a, b, x, y] = lsf_partitions(c, block).map(|(_, width)| width);
+                    debug_assert!(a <= 4 && b <= 4 && x <= 3 && y <= 3);
+                    w.put(16 * (5 * a + b) + 4 * x + y, 9);
+                } else {
+                    w.put(c.compress as u32, 4);
+                }
                 w.put((block != Block::Long) as u32, 1);
                 if block == Block::Long {
                     c.coding.table.iter().for_each(|&t| w.put(t as u32, 5));
@@ -927,7 +1119,9 @@ impl Shared {
                     c.coding.table[..2].iter().for_each(|&t| w.put(t as u32, 5));
                     c.subblock.iter().for_each(|&s| w.put(s as u32, 3));
                 }
-                w.put(c.preflag as u32, 1);
+                if !lsf {
+                    w.put(c.preflag as u32, 1);
+                }
                 w.put(c.scale as u32, 1);
                 w.put(c.coding.quad_table as u32, 1);
             }
@@ -988,45 +1182,48 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
     if near.len() < 2 {
         return paths;
     }
-    // At most 3^4 new points plus LEVELS originals. The allocator stores
-    // its back pointers in bytes.
-    for ms in [false, true] {
-        if near.iter().filter(|&&i| tried[i].ms == ms).count() < 2 {
-            continue;
-        }
-        let mut partial = vec![(0usize, 0.0f32, [0usize; 4])];
-        let mut next = Vec::new();
-        for k in 0..parts {
-            next.clear();
-            for &i in &near {
-                if tried[i].ms != ms {
-                    continue;
-                }
-                let c = &tried[i].choice[k];
-                for &(bits, d, mut path) in &partial {
-                    path[k] = i;
-                    next.push((bits + c.bits, d + c.distortion, path));
-                }
-            }
-            // A cheaper prefix with no more distortion wins for every suffix.
-            next.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            let mut best = f32::INFINITY;
-            next.retain(|&(_, d, _)| {
-                if d >= best {
-                    return false;
-                }
-                best = d;
-                true
-            });
-            core::mem::swap(&mut partial, &mut next);
-        }
-        for (bits, distortion, path) in partial {
-            let bytes = bits.div_ceil(8);
-            if points.iter().any(|p| p.bytes <= bytes && p.distortion <= distortion) {
+    // Single-part frames (e.g. LSF mono) cannot form cross-part combinations.
+    if parts > 1 {
+        // At most 3^4 new points plus LEVELS originals. The allocator stores
+        // its back pointers in bytes.
+        for ms in [false, true] {
+            if near.iter().filter(|&&i| tried[i].ms == ms).count() < 2 {
                 continue;
             }
-            points.push(Point { level: tried[path[0]].point.level, bytes, distortion });
-            paths.push(path);
+            let mut partial = vec![(0usize, 0.0f32, [0usize; 4])];
+            let mut next = Vec::new();
+            for k in 0..parts {
+                next.clear();
+                for &i in &near {
+                    if tried[i].ms != ms {
+                        continue;
+                    }
+                    let c = &tried[i].choice[k];
+                    for &(bits, d, mut path) in &partial {
+                        path[k] = i;
+                        next.push((bits + c.bits, d + c.distortion, path));
+                    }
+                }
+                // A cheaper prefix with no more distortion wins for every suffix.
+                next.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+                let mut best = f32::INFINITY;
+                next.retain(|&(_, d, _)| {
+                    if d >= best {
+                        return false;
+                    }
+                    best = d;
+                    true
+                });
+                core::mem::swap(&mut partial, &mut next);
+            }
+            for (bits, distortion, path) in partial {
+                let bytes = bits.div_ceil(8);
+                if points.iter().any(|p| p.bytes <= bytes && p.distortion <= distortion) {
+                    continue;
+                }
+                points.push(Point { level: tried[path[0]].point.level, bytes, distortion });
+                paths.push(path);
+            }
         }
     }
     // Prune dominated points to the exact Pareto frontier before `allocate()` runs (100% bit-exact DP result).
@@ -1047,9 +1244,17 @@ fn combinations(tried: &[Level], center: usize, points: &mut Vec<Point>) -> Vec<
     kept_paths
 }
 
+#[derive(Default)]
+struct AllocateScratch {
+    from: Vec<u8>,
+    full: Vec<usize>,
+    clamps: Vec<(u16, u16)>,
+    spans: Vec<(usize, usize, usize, f32, u32)>,
+}
+
 /// Choose a point per frame: least total distortion with the reservoir never overdrawn.
 /// `held`: bytes in the reservoir before the first frame.
-fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: usize) -> Vec<usize> {
+fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: usize, scratch: &mut AllocateScratch) -> Vec<usize> {
     let states = reservoir + 1;
     debug_assert!(states <= RESERVOIR + 1);
     let mut cost_buf = [f32::INFINITY; RESERVOIR + 1];
@@ -1058,11 +1263,17 @@ fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: u
     cost[held] = 0.0;
     let mut active_lo = held;
     let mut active_hi = held;
-    let mut from = vec![0u8; states * frames.len()];
-    let mut full = Vec::with_capacity(frames.len()); // state before a full reservoir
+    let need_from = states * frames.len();
+    if scratch.from.len() < need_from {
+        scratch.from.resize(need_from, 0);
+    }
+    let from = &mut scratch.from[..need_from];
+    scratch.full.clear();
+    scratch.full.reserve(frames.len().saturating_sub(scratch.full.capacity()));
+    let full = &mut scratch.full;
     let mut pick = [0u32; RESERVOIR + 1];
-    let mut clamps: Vec<(u16, u16)> = Vec::with_capacity(64);
-    let mut spans: Vec<(usize, usize, usize, f32, u32)> = Vec::with_capacity(64);
+    let clamps = &mut scratch.clamps;
+    let spans = &mut scratch.spans;
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn update_span(cost: &[f32], next: &mut [f32], pick: &mut [u32], r_off: usize, to_lo: usize, to_hi: usize, dist: f32, idx: u32) {
@@ -1170,7 +1381,7 @@ fn allocate(frames: &[Vec<Point>], capacity: &[usize], held: usize, reservoir: u
             let mut best_i = usize::MAX;
             let mut best_clamp = 0usize;
             let mut best_smin = f32::INFINITY;
-            for &(cs_u16, idx_u16) in &clamps {
+            for &(cs_u16, idx_u16) in clamps.iter() {
                 let cs = cs_u16 as usize;
                 if cs < cursor {
                     let seg_min = cost[cs..cursor].iter().copied().fold(f32::INFINITY, f32::min);
@@ -1307,9 +1518,10 @@ impl Average {
     const FLOOR: f32 = 0.3;
 
     fn new(kbps: u32, sample_rate: u32, channels: usize) -> Self {
-        let head = if channels == 2 { 36.0 } else { 21.0 } * 8.0;
-        let target = kbps as f32 * 1_152_000.0 / sample_rate as f32 - head;
-        let least = (144_000 * KBPS[0] / sample_rate) as f32 * 8.0 - head;
+        let head = (4 + side_bytes(sample_rate, channels)) as f32 * 8.0;
+        let factor = frame_factor(sample_rate);
+        let target = kbps as f32 * (factor * 8) as f32 / sample_rate as f32 - head;
+        let least = (factor * bitrates(sample_rate)[0] / sample_rate) as f32 * 8.0 - head;
         Average { target, head, least, need: [0.0; LEVELS], frames: 0.0, seen: 0.0, debt: 0.0, ratio: 1.0 }
     }
 
@@ -1406,7 +1618,7 @@ pub struct Encoder {
     sample_rate: u32,
     rate: usize,
     side: usize,
-    /// Frames decided together, and frames looked at beyond those.
+    /// Granule pairs decided together, and pairs looked at beyond those.
     chunk: usize,
     look: usize,
     shared: Shared,
@@ -1444,6 +1656,7 @@ pub struct Encoder {
     bytes: u64,
     crc: u16,
     stats: Stats,
+    alloc_scratch: AllocateScratch,
     started: bool,
     /// What `finish` returned.
     end: Option<Summary>,
@@ -1458,11 +1671,8 @@ impl Encoder {
         if !resample::RATES.contains(&sample_rate) {
             return Err(Error::SampleRate);
         }
-        match s.mode {
-            Mode::Cbr(kbps) if !KBPS.contains(&kbps) => return Err(Error::Bitrate),
-            Mode::Abr(kbps) if !(32..=320).contains(&kbps) => return Err(Error::Bitrate),
-            Mode::Vbr(q) if !(0.0..10.0).contains(&q) => return Err(Error::Quality),
-            _ => {}
+        if matches!(s.mode, Mode::Vbr(q) if !(0.0..10.0).contains(&q)) {
+            return Err(Error::Quality);
         }
         // bitrate for which everything is tuned
         let kbps = match s.mode {
@@ -1471,10 +1681,37 @@ impl Encoder {
         };
         let vbr = matches!(s.mode, Mode::Vbr(_));
         let input_rate = sample_rate;
-        let sample_rate = s.output_rate.unwrap_or_else(|| output_rate(input_rate, channels, kbps, vbr));
+        let sample_rate = s.output_rate.unwrap_or_else(|| {
+            let default = output_rate(input_rate, channels, kbps, vbr);
+            // Preserve every existing automatic MPEG-1 choice. Use the
+            // source clock family for rates only available in LSF.
+            if !vbr && kbps < 16.0 {
+                // At 24 kHz and 8 kbps the stereo side information leaves
+                // only three bytes for audio. Prefer larger frame payloads.
+                8000
+            } else if !vbr && (kbps < 32.0 || s.mode == Mode::Cbr(144)) {
+                if input_rate < 32000 { input_rate } else { default / 2 }
+            } else {
+                default
+            }
+        });
         let rate = RATES.iter().position(|&r| r == sample_rate).ok_or(Error::SampleRate)?;
+        let rates = bitrates(sample_rate);
+        match s.mode {
+            Mode::Cbr(k) if !rates.contains(&k) => return Err(Error::Bitrate),
+            Mode::Abr(k) if !(rates[0]..=rates[13]).contains(&k) => return Err(Error::Bitrate),
+            _ => {}
+        }
+        let kbps = match s.mode {
+            Mode::Vbr(q) if rate >= 3 => {
+                // one channel takes more than half of what two do
+                let all = at_quality(if rate < 6 { &VBR_KBPS_2 } else { &VBR_KBPS_25 }, q) * if channels == 1 { 0.6 } else { 1.0 };
+                all * sample_rate as f32 / 44100.0
+            }
+            _ => kbps,
+        };
         let model = Model::new(rate, sample_rate as f32, channels, kbps, matches!(s.mode, Mode::Abr(_)));
-        let tables = Tables::new(kbps, channels, sample_rate as f32, vbr);
+        let tables = Tables::new(kbps, channels, rate, sample_rate as f32, vbr);
         let treble = match s.mode {
             Mode::Vbr(q) if q < 2.0 && sample_rate > 32000 => Some(q),
             _ => None,
@@ -1484,8 +1721,9 @@ impl Encoder {
             Mode::Vbr(_) if tables.shape.vbr > 0.0 => tables.shape.vbr,
             // the bits that a lower sample rate saves go into quality
             Mode::Vbr(q) => {
-                let price = treble.map_or_else(|| at_quality(&VBR_PRICES, q), treble_price);
-                price * if sample_rate < input_rate.min(44100) { 0.62 } else { 1.0 }
+                let prices = [&VBR_PRICES, &VBR_PRICES_2, &VBR_PRICES_25][rate / 3];
+                let price = treble.map_or_else(|| at_quality(prices, q), treble_price);
+                price * if rate < 3 && sample_rate < input_rate.min(44100) { 0.62 } else { 1.0 }
             }
         };
         let ceiling = treble.map(|q| math::db(treble_ceiling(q) - 104.0));
@@ -1528,14 +1766,21 @@ impl Encoder {
             Mode::Abr(kbps) => Some(Average::new(kbps, sample_rate, channels)),
             _ => None,
         };
-        let (chunk, look) = if s.live { (LIVE_CHUNK, LIVE_AHEAD) } else { (CHUNK, AHEAD) };
+        let (mut chunk, mut look) = if s.live { (LIVE_CHUNK, LIVE_AHEAD) } else { (CHUNK, AHEAD) };
+        if rate >= 3 {
+            // Keep the duration of the analysis window similar at lower rates.
+            chunk = (chunk * sample_rate as usize).div_ceil(44100);
+            look = (look * sample_rate as usize).div_ceil(44100);
+        }
+        // the bitrate at 44.1 kHz with as many bits per line
+        let like = |kbps: u32| if rate < 3 { kbps } else { kbps * 44100 / sample_rate };
         let abr_ok = average.as_ref().is_some_and(|a| a.target > 2.5 * a.least);
         Ok(Encoder {
             mode: s.mode,
             threads: s.threads.max(1),
             sample_rate,
             rate,
-            side: if channels == 2 { 32 } else { 17 },
+            side: side_bytes(sample_rate, channels),
             chunk,
             look,
             shared,
@@ -1550,7 +1795,7 @@ impl Encoder {
             bias: 0.0,
             lowest: match s.mode {
                 Mode::Cbr(kbps) => {
-                    let per_ch = kbps / channels as u32;
+                    let per_ch = like(kbps) / channels as u32;
                     if per_ch <= 20 {
                         18
                     } else if per_ch <= 32 {
@@ -1564,7 +1809,7 @@ impl Encoder {
                     }
                 }
                 Mode::Abr(kbps) if abr_ok => {
-                    let per_ch = kbps / channels as u32;
+                    let per_ch = like(kbps) / channels as u32;
                     if per_ch <= 32 {
                         12
                     } else if per_ch <= 64 {
@@ -1592,6 +1837,7 @@ impl Encoder {
             bytes: 0,
             crc: 0,
             stats: Stats::default(),
+            alloc_scratch: AllocateScratch::default(),
             started: false,
             end: None,
         })
@@ -1636,9 +1882,13 @@ impl Encoder {
     fn push_with(&mut self, len: usize, get: impl Fn(usize, usize) -> f32, out: &mut Vec<u8>) {
         self.start(out);
         let mut from = 0;
+        let step = match &self.convert {
+            Some(c) => c.input_batch(1152 * self.chunk),
+            None => 1152 * self.chunk,
+        };
         while from < len {
             // in pieces, so that a long input is never held twice
-            let to = len.min(from + 1152 * self.chunk);
+            let to = len.min(from + step);
             let before = self.input.end();
             for ch in 0..self.channels() {
                 let x = (from..to).map(|i| {
@@ -1651,7 +1901,7 @@ impl Encoder {
                 }
             }
             if let Some(c) = &mut self.convert {
-                c.run(false, &mut self.input.pcm);
+                c.run_threads(false, self.threads, &mut self.input.pcm);
             }
             self.samples += (self.input.end() - before) as u64;
             from = to;
@@ -1669,7 +1919,7 @@ impl Encoder {
         self.start(out);
         if let Some(c) = &mut self.convert {
             let before = self.input.end();
-            c.run(true, &mut self.input.pcm);
+            c.run_threads(true, self.threads, &mut self.input.pcm);
             self.samples += (self.input.end() - before) as u64;
         }
         let frames = (self.samples + DELAY as u64 + 1).div_ceil(1152);
@@ -1683,7 +1933,8 @@ impl Encoder {
         }
         debug_assert!(self.heads.is_empty());
         let header = self.info(true);
-        self.stats.kbps = (self.bytes + header.len() as u64) as f64 * 8.0 * self.sample_rate as f64 / (frames as f64 * 1152.0) / 1000.0;
+        let audio_samples = self.sizes.frames() as f64 * (1152 / self.frames_per_pair()) as f64;
+        self.stats.kbps = (self.bytes + header.len() as u64) as f64 * 8.0 * self.sample_rate as f64 / audio_samples / 1000.0;
         let end = Summary { header, stats: self.stats };
         self.end = Some(end.clone());
         end
@@ -1699,7 +1950,7 @@ impl Encoder {
 
     fn info(&self, known: bool) -> Vec<u8> {
         let info = Info {
-            header: [0xff, 0xfb, (self.rate as u8) << 2, if self.channels() == 1 { 0b1100_0100 } else { 0b0100_0100 }],
+            header: [0xff, self.header_byte(), (self.rate as u8 % 3) << 2, if self.channels() == 1 { 0b1100_0100 } else { 0b0100_0100 }],
             cbr: match self.mode {
                 Mode::Cbr(kbps) => Some(kbps),
                 _ => None,
@@ -1721,11 +1972,21 @@ impl Encoder {
             delay: DELAY,
             lowpass: self.shared.tables.shape.lowpass,
         };
-        info.frame(&KBPS, known)
+        info.frame(bitrates(self.sample_rate), known)
+    }
+
+    fn header_byte(&self) -> u8 {
+        [0xfb, 0xf3, 0xe3][self.rate / 3]
+    }
+
+    // The filterbank and psychoacoustic model always work on pairs
+    // of granules. LSF packs each granule in its own physical frame.
+    fn frames_per_pair(&self) -> usize {
+        if self.rate >= 3 { 2 } else { 1 }
     }
 
     fn size(&self, kbps: u32, pad: bool) -> usize {
-        (144_000 * kbps / self.sample_rate) as usize + pad as usize
+        (frame_factor(self.sample_rate) * kbps / self.sample_rate) as usize + pad as usize
     }
 
     /// Bytes for main data.
@@ -1734,12 +1995,16 @@ impl Encoder {
     }
 
     fn reservoir(&self, kbps: u32) -> usize {
-        RESERVOIR.min(BUFFER.saturating_sub(self.size(kbps, true)))
+        let limit = if self.rate >= 3 { 255 } else { RESERVOIR };
+        limit.min(BUFFER.saturating_sub(self.size(kbps, true)))
     }
 
-    fn padding(&self, f: usize) -> bool {
-        let Mode::Cbr(kbps) = self.mode else { return false };
-        let (n, r) = ((144_000 * kbps % self.sample_rate) as u64, self.sample_rate as u64);
+    fn padding(&self, f: usize, planned: Option<u32>) -> bool {
+        let kbps = match (self.mode, planned) {
+            (Mode::Cbr(k), _) | (_, Some(k)) => k,
+            _ => return false,
+        };
+        let (n, r) = ((frame_factor(self.sample_rate) * kbps % self.sample_rate) as u64, self.sample_rate as u64);
         (f as u64 + 1) * n / r > f as u64 * n / r
     }
 
@@ -1776,7 +2041,7 @@ impl Encoder {
             .map(|i| [1, 2].map(|k| model.block(&mut self.listener, attacks[2 * i + k], attacks[2 * i + k + 1])))
             .collect();
         // Launch GPU subbands + MDCT asynchronously right now so it runs in parallel with CPU short() + long power_into().
-        let pending_fb = if n >= 16 {
+        let pending_fb = if n >= 16 && self.rate < 3 {
             let n_out_gr = 2 * n;
             let n_gr = n_out_gr + 1;
             let pcm_stride = n_gr * LINES + 480;
@@ -1974,7 +2239,8 @@ impl Encoder {
         let first = self.first;
         let known = (self.chunk + self.look).min(left);
         let chunk = self.chunk.min(left);
-        let have = self.ahead.len();
+        let per_pair = self.frames_per_pair();
+        let have = self.ahead.len() / per_pair;
         #[cfg(all(feature = "apple", target_vendor = "apple"))]
         let (psy, pending_fb) = self.listen(first + have, known - have);
         #[cfg(not(all(feature = "apple", target_vendor = "apple")))]
@@ -2116,14 +2382,18 @@ impl Encoder {
                         })
                     })
                     .collect();
-                let abr_steady = self.abr_steady;
-                let is_cbr = matches!(self.mode, Mode::Cbr(_));
-                self.ahead.extend(parallel(psy.len(), self.threads, |i| {
+                let search = if matches!(self.mode, Mode::Cbr(_)) {
+                    (10, 0.75)
+                } else {
+                    (if self.abr_steady { 8 } else { 14 }, shared.tables.shape.refine)
+                };
+                self.ahead.extend(parallel(psy.len() * per_pair, self.threads, |frame| {
+                    let (i, first) = (frame / per_pair, frame % per_pair);
                     let sb0 = &subbands[0][2 * i..2 * i + 3];
                     if channels == 2 {
-                        shared.analyze(&[sb0, &subbands[1][2 * i..2 * i + 3]], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
+                        shared.analyze(&[sb0, &subbands[1][2 * i..2 * i + 3]], &psy[i], &surges[i], first, lowest, search)
                     } else {
-                        shared.analyze(&[sb0], &psy[i], &surges[i], lowest, abr_steady, is_cbr)
+                        shared.analyze(&[sb0], &psy[i], &surges[i], first, lowest, search)
                     }
                 }));
             }
@@ -2131,8 +2401,18 @@ impl Encoder {
         self.psy.extend(psy);
         self.surge.extend(surges);
 
+        let pairs = chunk;
+        // Discard an unneeded second granule only at end of stream.
+        let trim = usize::from(per_pair == 2 && last && pairs == left && (self.samples + DELAY as u64 + 1).div_ceil(576) % 2 != 0);
+        let (chunk, known) = (chunk * per_pair - trim, known * per_pair - trim);
+        self.ahead.truncate(known);
+        let plan = match self.mode {
+            Mode::Abr(_) if per_pair == 2 => self.lsf_rates(chunk, known),
+            _ => Vec::new(),
+        };
         let mut levels = match self.mode {
-            Mode::Cbr(kbps) => self.constant(kbps, chunk, known),
+            Mode::Cbr(kbps) => self.constant(kbps, chunk, known, &[]),
+            Mode::Abr(_) if per_pair == 2 => self.constant(160, chunk, known, &plan),
             _ => self.variable(chunk, known),
         };
         let mut bodies = parallel(chunk, self.threads, |i| {
@@ -2142,13 +2422,18 @@ impl Encoder {
         });
         let mut bytes = 0;
         for (i, (body, l)) in bodies.iter_mut().zip(&mut levels).enumerate() {
-            bytes += self.place(i, body, l);
+            bytes += self.place(i, body, l, plan.get(i).copied());
         }
         if let Some(a) = &mut self.average {
-            a.book(bytes as f32 * 8.0, chunk);
+            if per_pair == 2 {
+                // Carry both over- and underspend from rounding to whole slots.
+                a.debt += bytes as f32 * 8.0 - (a.target + a.head) * chunk as f32;
+            } else {
+                a.book(bytes as f32 * 8.0, chunk);
+            }
         }
-        self.first += chunk;
-        if last && chunk == left {
+        self.first += pairs;
+        if last && pairs == left {
             self.data.resize(self.data.len() + self.held, 0);
         }
         // frames whose main data is complete
@@ -2166,8 +2451,8 @@ impl Encoder {
         self.bytes += (out.len() - from) as u64;
         self.data.drain(..used);
         self.ahead.drain(..chunk);
-        self.psy.drain(..chunk);
-        self.surge.drain(..chunk);
+        self.psy.drain(..pairs);
+        self.surge.drain(..pairs);
         // the short windows reach back furthest, but those of the granules before are kept
         self.input.forget((CENTRE + 1152 * self.first - model::LONG_REACH.0).min(BASE + 1152 * self.first));
         // The padding of the frames repeats after `turn` of them, so they may count from there.
@@ -2180,14 +2465,14 @@ impl Encoder {
 
     /// Puts the main data of frame `i` of the chunk into the stream, and queues its header. Returns the size of
     /// the frame.
-    fn place(&mut self, i: usize, body: &mut Vec<u8>, l: &mut Level) -> usize {
+    fn place(&mut self, i: usize, body: &mut Vec<u8>, l: &mut Level, planned: Option<u32>) -> usize {
         let (held, side) = (self.held, self.side);
-        let pad = self.padding(self.first + i);
-        let kbps = match self.mode {
-            Mode::Cbr(kbps) => kbps,
+        let pad = self.padding(self.first * self.frames_per_pair() + i, planned);
+        let kbps = match (self.mode, planned) {
+            (Mode::Cbr(kbps), _) | (_, Some(kbps)) => kbps,
             _ => {
                 let fits = |&&k: &&u32| self.size(k, false) > 4 + side && held + self.room(k, false) >= body.len();
-                *KBPS.iter().find(fits).unwrap_or(&320)
+                *bitrates(self.sample_rate).iter().find(fits).expect("frame fits the maximum rate")
             }
         };
         let room = self.room(kbps, pad);
@@ -2203,9 +2488,9 @@ impl Encoder {
         }
         let blocks = self.ahead[i].blocks;
         let mut w = BitWriter::default();
-        w.put(0xfffb, 16);
-        w.put(KBPS.iter().position(|&k| k == kbps).unwrap() as u32 + 1, 4);
-        w.put(self.rate as u32, 2);
+        w.put(0xff00 | self.header_byte() as u32, 16);
+        w.put(bitrates(self.sample_rate).iter().position(|&k| k == kbps).unwrap() as u32 + 1, 4);
+        w.put(self.rate as u32 % 3, 2);
         w.put((pad as u32) << 1, 2);
         w.put(if self.channels() == 1 { 0b1100_0000 } else { 0b0100_0000 | (l.ms as u32) << 5 } | 0b0100, 8);
         self.shared.side_info(blocks, l, held, &mut w);
@@ -2213,20 +2498,20 @@ impl Encoder {
         debug_assert_eq!(w.bytes.len(), 4 + side);
         self.heads.push_back((w.bytes, room));
         let left = held + room - body.len();
-        self.held = left.min(self.reservoir(kbps));
+        self.held = left.min(self.reservoir(if planned.is_some() { 160 } else { kbps }));
         body.resize(body.len() + left - self.held, 0);
         self.data.append(body);
         // these stop rather than start over after years on a 32-bit target
         self.stats.frames = self.stats.frames.saturating_add(1);
         self.stats.ms_frames = self.stats.ms_frames.saturating_add(l.ms as usize);
         self.stats.distortion += l.point.distortion as f64;
-        self.stats.short_granules = self.stats.short_granules.saturating_add(blocks.iter().filter(|&&b| b == Block::Short).count());
+        self.stats.short_granules = self.stats.short_granules.saturating_add(blocks[..2 / self.frames_per_pair()].iter().filter(|&&b| b == Block::Short).count());
         4 + side + room
     }
 
     /// Levels of the chunk at a constant price, with an average bitrate or a quality in mind.
     fn variable(&mut self, chunk: usize, known: usize) -> Vec<Level> {
-        let most = self.room(320, false);
+        let most = self.room(bitrates(self.sample_rate)[13], false);
         if self.average.is_none() {
             let price = self.shared.prices[0];
             #[cfg(all(feature = "apple", target_vendor = "apple"))]
@@ -2280,16 +2565,20 @@ impl Encoder {
                         let base_p = price * shared.tables.shape.vbr_short.p_pow(0.5 * short as f32);
                         let (mut p, mut step) = (base_p * 1.1, 1.1 * 1.05);
                         loop {
-                            // Fast draft pre-check skips full polish/trim when clearly still over 320 kbps.
-                            if p < DEAR {
-                                let draft = shared.level(&ahead[i], p, false);
-                                if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
-                                    p = if p < 1e6 * base_p { p * step } else { DEAR };
-                                    step *= 1.05;
-                                    continue;
+                            // Fast draft pre-check skips full polish/trim when clearly still over max bitrate,
+                            // and resumes directly into polish/trim without repeating search/quantization when it passes.
+                            let l = if p < DEAR {
+                                match shared.level_if_under(&ahead[i], p, most + 32) {
+                                    Some(l) => l,
+                                    None => {
+                                        p = if p < 1e6 * base_p { p * step } else { DEAR };
+                                        step *= 1.05;
+                                        continue;
+                                    }
                                 }
-                            }
-                            let l = shared.level(&ahead[i], p, true);
+                            } else {
+                                shared.level(&ahead[i], p, true)
+                            };
                             if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
                                 levels[i] = l;
                                 break;
@@ -2310,16 +2599,19 @@ impl Encoder {
                     let (mut p, mut step) = (base_p, 1.1);
                     let mut first = true;
                     loop {
-                        if !first && p < DEAR {
-                            let draft = shared.level(&ahead[i], p, false);
-                            if draft.point.bytes > most + 32 || !draft.point.distortion.is_finite() {
-                                p = if p < 1e6 * base_p { p * step } else { DEAR };
-                                step *= 1.05;
-                                continue;
+                        let l = if !first && p < DEAR {
+                            match shared.level_if_under(&ahead[i], p, most + 32) {
+                                Some(l) => l,
+                                None => {
+                                    p = if p < 1e6 * base_p { p * step } else { DEAR };
+                                    step *= 1.05;
+                                    continue;
+                                }
                             }
-                        }
-                        first = false;
-                        let l = shared.level(&ahead[i], p, true);
+                        } else {
+                            first = false;
+                            shared.level(&ahead[i], p, true)
+                        };
                         if l.point.bytes <= most && l.point.distortion.is_finite() || p >= DEAR {
                             return l;
                         }
@@ -2390,7 +2682,7 @@ impl Encoder {
         // Bits of stuffing that frames of these sizes get, as `place` will choose them. A frame that is larger than
         // the smallest and leaves more over than the reservoir takes, which the largest do at 32 kHz, is dearer than
         // its data. Stuffing in the smallest frames is left out: no price changes it.
-        let frame: Vec<(usize, usize)> = KBPS.iter().map(|&k| (self.room(k, false), self.reservoir(k))).collect();
+        let frame: Vec<(usize, usize)> = bitrates(self.sample_rate).iter().map(|&k| (self.room(k, false), self.reservoir(k))).collect();
         let reservoir = self.held;
         let stuffing = |bytes: &mut dyn Iterator<Item = usize>| {
             let (mut held, mut lost) = (reservoir, 0);
@@ -2523,10 +2815,58 @@ impl Encoder {
         }
     }
 
-    /// Levels of the chunk at a constant bitrate.
-    fn constant(&mut self, kbps: u32, chunk: usize, known: usize) -> Vec<Level> {
-        let (first, threads, reservoir) = (self.first, self.threads, self.reservoir(kbps));
-        let capacity: Vec<usize> = (first..first + known).map(|f| self.room(kbps, self.padding(f))).collect();
+    /// An LSF frame can have as little as three bytes of main data, or
+    /// more than a channel can spend. Control the actual slot budget rather
+    /// than inferring file size from the quantizer's useful bits. Distribute
+    /// upgrades between adjacent bitrate indices in order of relative need.
+    fn lsf_rates(&self, chunk: usize, known: usize) -> Vec<u32> {
+        let avg = self.average.as_ref().unwrap();
+        let first = self.first * 2;
+        let size = |i, k| self.size(k, self.padding(first + i, Some(k)));
+        let mut rates = vec![LSF_KBPS[0]; known];
+        // Plan the lookahead separately so it can't borrow from the chunk.
+        for range in [0..chunk, chunk..known] {
+            if range.is_empty() {
+                continue;
+            }
+            let budget = (avg.target + avg.head) * range.len() as f32
+                - if range.start == 0 { avg.debt } else { 0.0 };
+            let bits = |level: usize| range.clone().map(|i| {
+                let a = &self.ahead[i];
+                a.guess[level.max(a.lowest)].bits + avg.head
+            }).sum::<f32>();
+            let level = (0..LEVELS - 1).find(|&l| bits(l) <= budget).unwrap_or(LEVELS - 2);
+            let mut upgrades = Vec::with_capacity(13 * range.len());
+            let mut left = budget / 8.0;
+            for i in range {
+                let a = &self.ahead[i];
+                let need = a.guess[level.max(a.lowest)].bits.max(0.0) + avg.head;
+                left -= size(i, rates[i]) as f32;
+                for pair in LSF_KBPS.windows(2) {
+                    let priority = need / (pair[0] + pair[1]) as f32;
+                    upgrades.push((priority, i, pair[1]));
+                }
+            }
+            upgrades.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            for (_, i, k) in upgrades {
+                let cost = (size(i, k) - size(i, rates[i])) as f32;
+                if left < cost * 0.5 {
+                    break;
+                }
+                rates[i] = k;
+                left -= cost;
+            }
+        }
+        rates
+    }
+
+    /// Allocate against known frame capacities (CBR or a planned LSF ABR chunk).
+    fn constant(&mut self, kbps: u32, chunk: usize, known: usize, plan: &[u32]) -> Vec<Level> {
+        let (first, threads, reservoir) = (self.first * self.frames_per_pair(), self.threads, self.reservoir(kbps));
+        let capacity: Vec<usize> = (0..known).map(|i| {
+            let planned = plan.get(i).copied();
+            self.room(planned.unwrap_or(kbps), self.padding(first + i, planned))
+        }).collect();
         let shared = &self.shared;
         // `near`: consider only levels close to this one, and the last.
         // Prune dominated points (never pruning the emergency exit LEVELS - 1) for exact faster DP.
@@ -2565,7 +2905,7 @@ impl Encoder {
         let mut round = 0;
         let mut tried: Vec<Vec<Level>> = (0..chunk).map(|_| Vec::new()).collect();
         loop {
-            chosen = allocate(&points, &capacity, self.held, reservoir);
+            chosen = allocate(&points, &capacity, self.held, reservoir, &mut self.alloc_scratch);
             let mut want: Vec<usize> = points.iter().zip(&chosen).map(|(p, &c)| p[c].level).collect();
             if round < 2 {
                 // frames that could use more bits than expected: extend existing analysis down to lowest = 0 in-place
@@ -2674,12 +3014,12 @@ impl Encoder {
             // The estimated lookahead remains in points[chunk..]. For the frames
             // being written, offer the allocator only actual, measured choices.
             let paths: Vec<_> = tried.iter().enumerate().map(|(i, t)| combinations(t, levels[i], &mut points[i])).collect();
-            let selected = allocate(&points, &capacity, self.held, reservoir);
+            let selected = allocate(&points, &capacity, self.held, reservoir, &mut self.alloc_scratch);
             tried.into_iter().enumerate().map(|(i, mut t)| {
                 let path = paths[i][selected[i]];
                 let point = points[i][selected[i]];
                 levels[i] = point.level;
-                let n = 2 * shared.channels;
+                let n = t[0].choice.len();
                 let p0 = path[0];
                 if path[1..n].iter().all(|&p| p == p0) {
                     let mut lvl = t.swap_remove(p0);
